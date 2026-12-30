@@ -1,0 +1,48 @@
+{
+  "name": "nano-zaps",
+  "version": "0.1.0",
+  "description": "Nostr x Nano Bridge (Nano Zaps): open NIP spec, BIP-340 Schnorr receipt verifier, replay-proof store, OBS livestream alert overlay, and WebNano creator widget",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TruckerMatt/nano-zaps.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "nano-zaps": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "NIP-NANO-ZAPS.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.8.1",
+    "nanocurrency-web": "^2.0.0",
+    "uqr": "^0.1.3",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.6.0",
+    "vitest": "^3.2.7"
+  }
+}
