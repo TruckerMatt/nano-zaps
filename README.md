@@ -68,7 +68,7 @@ Receipts are signed only when both `NOSTR_VERIFIER_PRIVKEY` and `--pubkey` are s
 
 A payment without a claim token is shown anonymously, and any name or message sent with it is dropped. A payment whose amount has a random part is refused without its token (`CLAIM_REQUIRED`). Keep the token secret: whoever holds it can claim the payment.
 
-The widget keeps its tokens in `sessionStorage`, so it can be closed and opened again, or the page reloaded, before a tip is claimed. Closing the browser tab loses them. Scripts on the embedding page can read them.
+The widget keeps its tokens in `sessionStorage`, so it can be closed and opened again, or the page reloaded, before a tip is claimed. Each opening asks for a new amount; the stored tokens are used only to claim. Closing the browser tab loses them. Scripts on the embedding page can read them.
 
 The overlay leaves the random part out of the amounts it shows; the API returns exact amounts.
 
@@ -76,7 +76,7 @@ The overlay leaves the random part out of the amounts it shows; the API returns 
 
 Claims are kept in `./nano-zaps.zaps-state.json` unless `--state-file` says otherwise, with new claims appended to `<file>.journal`. Keep both files together and private: they also hold the key that signs claim tokens. A damaged history row is skipped with a warning and its hash stays claimed.
 
-Only one server can use a state file: it holds `<file>.lock` while it runs, and a second one refuses to start. Give each server its own `--state-file`. After a crash the next start takes the lock over, at once if the old process is gone, otherwise within 15 seconds. `ZapReplayStore` used directly from code does not lock; use `acquireStateLock` for that.
+Only one server can use a state file: it holds `<file>.lock` while it runs, and a second one refuses to start. Give each server its own `--state-file`. After a crash the next start takes the lock over, at once if the old process is gone, otherwise within 15 seconds. A running server's lock can still be taken over when containers share both the folder and a hostname, or when machines' clocks differ by more than 15 seconds, so run only one server per state file. A server that loses its lock logs it once and `nano-zaps serve` exits with code 1. `ZapReplayStore` used directly from code does not lock; use `acquireStateLock` for that.
 
 With `--state-file none` claims are lost on restart, so payments made before the start are refused. After 500,000 claims the oldest tenth is forgotten, and blocks from that period are refused.
 

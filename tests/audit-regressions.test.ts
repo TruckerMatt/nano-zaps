@@ -531,7 +531,7 @@ describe("Z6-Z9", () => {
     expect(result).toEqual({ ok: true });
     expect(waits).toBe(2);
 
-    const intent = { claimToken: "t", recipientAddress: CREATOR_ADDR, amountRaw: "50000000000000000000000000123", amountXno: "0.050000000000000000000000000123", expiresAt: 1 };
+    const intent = { claimToken: "t", recipientAddress: CREATOR_ADDR, amountRaw: "50000000000000000000000000123", expiresAt: 1 };
     const deps = { fetch: async () => Response.json(intent), sleep: async () => {} };
     await expect(requestIntent("http://zaps.test", "0.05", "nano_other", deps)).rejects.toThrow(/different Nano address/);
     await expect(requestIntent("http://zaps.test", "0.05", CREATOR_ADDR, deps)).resolves.toMatchObject(intent);

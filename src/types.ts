@@ -120,6 +120,11 @@ export interface NanoZapServerOptions {
   maxBlockAgeSec?: number;
   /** Path to atomic 0600 JSON replay-protection state file. */
   stateFile?: string;
+  /**
+   * Called once when another server has taken the state file over. This server can no longer
+   * record claims and should be stopped.
+   */
+  onStateLockLost?: () => void;
   /** Bind host (default: 127.0.0.1). */
   host?: string;
   /** Bind port (default: 4050; 0 for ephemeral). */

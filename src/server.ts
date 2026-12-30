@@ -176,7 +176,14 @@ export async function createNanoZapServer(
   options: NanoZapServerOptions
 ): Promise<NanoZapServerInstance> {
   // Two servers with one state file would not see each other's claims.
-  const lock = options.stateFile ? await acquireStateLock(options.stateFile) : undefined;
+  const lock = options.stateFile
+    ? await acquireStateLock(options.stateFile, {
+        onLost: (err) => {
+          console.error(`[nano-zaps] ${err.message}. This server can no longer record claims: stop it.`);
+          options.onStateLockLost?.();
+        },
+      })
+    : undefined;
   try {
     const server = await startServer(options, lock);
     return {

@@ -245,6 +245,7 @@ async function main() {
         }
       }
     }
+    let onStateLockLost = (): void => process.exit(1);
     const server = await createNanoZapServer({
       recipientAddress,
       recipientPubkey,
@@ -256,6 +257,7 @@ async function main() {
       minZapXno,
       maxBlockAgeSec,
       stateFile,
+      onStateLockLost: () => onStateLockLost(),
       trustProxy,
       host,
       port,
@@ -271,10 +273,9 @@ async function main() {
     }
 
     let closing = false;
-    const shutdown = async () => {
+    const shutdown = async (exitCode = 0) => {
       if (closing) return;
       closing = true;
-      let exitCode = 0;
       try {
         await server.close();
       } catch (err) {
@@ -284,6 +285,7 @@ async function main() {
         process.exit(exitCode);
       }
     };
+    onStateLockLost = () => void shutdown(1);
     process.on("SIGINT", () => void shutdown());
     process.on("SIGTERM", () => void shutdown());
     return;

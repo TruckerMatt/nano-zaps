@@ -1,6 +1,6 @@
 // Payment steps of the widget, free of DOM code so that they can be tested.
 
-import { INTENT_OFFSET_UNIT, rawToXno, xnoToRaw } from "../units";
+import { INTENT_OFFSET_UNIT, xnoToRaw } from "../units";
 
 const RETRY_CODES = new Set(["NOT_CONFIRMED", "RPC_ERROR"]);
 
@@ -8,8 +8,6 @@ export interface ZapIntentReply {
   claimToken: string;
   recipientAddress: string;
   amountRaw: string;
-  /** Derived from amountRaw here, never taken from the server. */
-  amountXno: string;
   /** Unix time by which the payment must be made. */
   expiresAt: number;
 }
@@ -42,6 +40,17 @@ async function postJson(
   return { status: res.status, data };
 }
 
+/** True when a raw amount is the requested one plus at most the part that identifies the intent. */
+export function isRequestedAmount(amountRaw: string, requestedXno: string): boolean {
+  if (!/^\d{1,39}$/.test(amountRaw)) return false;
+  try {
+    const offset = BigInt(amountRaw) - xnoToRaw(requestedXno);
+    return offset >= 0n && offset < INTENT_OFFSET_UNIT;
+  } catch {
+    return false;
+  }
+}
+
 /** Asks the server for a unique amount and the token that claims a payment of it. */
 export async function requestIntent(
   endpoint: string,
@@ -58,7 +67,6 @@ export async function requestIntent(
     typeof reply.claimToken !== "string" ||
     typeof reply.recipientAddress !== "string" ||
     typeof reply.amountRaw !== "string" ||
-    !/^\d{1,39}$/.test(reply.amountRaw) ||
     typeof reply.expiresAt !== "number"
   ) {
     throw new Error("Unexpected reply from the zap server");
@@ -66,16 +74,13 @@ export async function requestIntent(
   if (!sameAddress(reply.recipientAddress, expectedAddress)) {
     throw new Error("The zap server uses a different Nano address than this page. Not paying.");
   }
-  const amountRaw = BigInt(reply.amountRaw);
-  const requestedRaw = xnoToRaw(amountXno);
-  if (amountRaw < requestedRaw || amountRaw >= requestedRaw + INTENT_OFFSET_UNIT) {
+  if (!isRequestedAmount(reply.amountRaw, amountXno)) {
     throw new Error("The zap server asks for a different amount than this page. Not paying.");
   }
   return {
     claimToken: reply.claimToken,
     recipientAddress: reply.recipientAddress,
     amountRaw: reply.amountRaw,
-    amountXno: rawToXno(amountRaw),
     expiresAt: reply.expiresAt,
   };
 }

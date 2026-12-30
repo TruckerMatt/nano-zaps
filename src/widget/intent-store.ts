@@ -1,12 +1,10 @@
 // Remembers intents for this browser tab, so that closing the widget does not lose a tip.
-import type { ZapIntentReply } from "./zap-flow";
+import { isRequestedAmount, type ZapIntentReply } from "./zap-flow";
 
 const STORAGE_KEY = "nano-zaps:intents:v1";
-const MAX_STORED = 10;
+const MAX_STORED = 20;
 /** The server accepts a claim for up to this long after the payment. */
 const CLAIM_GRACE_SEC = 3600;
-/** Do not offer an intent for payment when it is about to expire. */
-const MIN_TIME_TO_PAY_SEC = 300;
 
 export interface StoredIntent extends ZapIntentReply {
   endpoint: string;
@@ -19,7 +17,7 @@ export interface StoredIntent extends ZapIntentReply {
 export type IntentStorage = Pick<Storage, "getItem" | "setItem">;
 
 export class IntentMemory {
-  /** Newest first. */
+  /** Paid ones first, then newest first. */
   private intents: StoredIntent[] = [];
 
   /** `storage` may be null, or throw, when the browser blocks it. */
@@ -45,16 +43,6 @@ export class IntentMemory {
     );
   }
 
-  /** An unpaid intent for the same amount that leaves enough time to pay. */
-  payable(endpoint: string, address: string, requestedXno: string): StoredIntent | undefined {
-    return this.claimable(endpoint, address).find(
-      (i) =>
-        i.requestedXno === requestedXno &&
-        !i.txHash &&
-        this.nowSeconds() < i.expiresAt - MIN_TIME_TO_PAY_SEC
-    );
-  }
-
   /** Adds an intent, or replaces the stored copy of it. */
   put(intent: StoredIntent): void {
     this.save([intent, ...this.without(intent.claimToken)]);
@@ -70,7 +58,11 @@ export class IntentMemory {
 
   private save(intents: StoredIntent[]): void {
     const now = this.nowSeconds();
-    this.intents = intents.filter((i) => now < i.expiresAt + CLAIM_GRACE_SEC).slice(0, MAX_STORED);
+    // Paid ones come first, so that opening the widget many times does not push them out.
+    this.intents = intents
+      .filter((i) => now < i.expiresAt + CLAIM_GRACE_SEC)
+      .sort((a, b) => Number(Boolean(b.txHash)) - Number(Boolean(a.txHash)))
+      .slice(0, MAX_STORED);
     try {
       this.storage?.setItem(STORAGE_KEY, JSON.stringify(this.intents));
     } catch {
@@ -84,9 +76,10 @@ function isStoredIntent(value: unknown): value is StoredIntent {
   return (
     typeof i === "object" &&
     i !== null &&
-    [i.endpoint, i.requestedXno, i.claimToken, i.recipientAddress, i.amountRaw, i.amountXno].every(
+    [i.endpoint, i.requestedXno, i.claimToken, i.recipientAddress, i.amountRaw].every(
       (v) => typeof v === "string"
     ) &&
+    isRequestedAmount(i.amountRaw, i.requestedXno) &&
     typeof i.expiresAt === "number" &&
     (i.txHash === undefined || typeof i.txHash === "string")
   );

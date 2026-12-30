@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 
@@ -12,6 +12,13 @@ export interface StateLock {
   /** Throws when another server has taken the file over, for example while this one was asleep. */
   assertHeld(): void;
   release(): void;
+}
+
+export interface StateLockOptions {
+  /** Called once when the lock is lost: another server took it over, or its file was deleted. */
+  onLost?: (error: Error) => void;
+  /** How often the holder refreshes the lock file (default: 3000). */
+  heartbeatMs?: number;
 }
 
 interface Holder {
@@ -59,9 +66,13 @@ function isAbandoned(path: string): boolean {
 
 /**
  * Makes this process the only server that uses a state file. The lock is a file that its
- * holder refreshes, so it also works between containers that share a folder.
+ * holder refreshes, so it also works between containers that share a folder, unless they
+ * share a hostname too or their machines' clocks differ by more than STALE_MS.
  */
-export async function acquireStateLock(stateFile: string): Promise<StateLock> {
+export async function acquireStateLock(
+  stateFile: string,
+  options: StateLockOptions = {}
+): Promise<StateLock> {
   const path = `${stateFile}.lock`;
   const id = randomUUID();
   const content = JSON.stringify({ id, pid: process.pid, host: hostname() } satisfies Holder);
@@ -91,20 +102,35 @@ export async function acquireStateLock(stateFile: string): Promise<StateLock> {
   }
   heldHere.add(id);
 
+  /** True when we hold the lock; reports its loss, but not a file that is unreadable for a moment. */
+  const check = (): boolean => {
+    if (!heldHere.has(id)) return false;
+    const holder = readHolder(path);
+    if (holder?.id === id) return true;
+    if (holder || !existsSync(path)) {
+      heldHere.delete(id);
+      clearInterval(timer);
+      options.onLost?.(lostError());
+    }
+    return false;
+  };
+  const lostError = () =>
+    new Error(
+      `Lost the lock on state file ${stateFile}: another nano-zaps server took it over, or ${path} was deleted`
+    );
+
   const timer = setInterval(() => {
     try {
-      if (isOurs()) utimesSync(path, new Date(), new Date());
+      if (check()) utimesSync(path, new Date(), new Date());
     } catch {
       // Tried again at the next beat; assertHeld protects the state file meanwhile.
     }
-  }, HEARTBEAT_MS);
+  }, options.heartbeatMs ?? HEARTBEAT_MS);
   timer.unref();
 
   return {
     assertHeld() {
-      if (!heldHere.has(id) || !isOurs()) {
-        throw new Error(`State file ${stateFile} was taken over by another nano-zaps server`);
-      }
+      if (!check()) throw lostError();
     },
     release() {
       clearInterval(timer);

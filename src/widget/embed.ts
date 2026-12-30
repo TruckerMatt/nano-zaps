@@ -2,6 +2,7 @@
 // STRICT XSS HYGIENE: uses DOM APIs + textContent exclusively (zero innerHTML).
 
 import { IntentMemory, type StoredIntent } from "./intent-store";
+import { rawToXno } from "../units";
 import { claimWithAny, claimZap, requestIntent, webNanoPayUrl } from "./zap-flow";
 
 interface WindowNanoProvider {
@@ -137,14 +138,16 @@ function openZapModal(btn: HTMLElement): void {
     // The payment may belong to an intent from before the widget was closed.
     const open = memory.claimable(endpoint, address);
     const candidates = intent ? [intent, ...open.filter((i) => i.claimToken !== intent!.claimToken)] : open;
+    // The intent this very payment was made for goes first.
+    candidates.sort((a, b) => Number(b.txHash === hash) - Number(a.txHash === hash));
     if (candidates.length === 0) {
       status.textContent = "The payment is not ready yet.";
       return;
     }
     claiming = true;
     status.textContent = "Verifying on-chain...";
-    const result = await claimWithAny(candidates, ({ claimToken }) =>
-      claimZap(
+    const result = await claimWithAny(candidates, async ({ claimToken }) => {
+      const reply = await claimZap(
         endpoint,
         {
           txHash: hash,
@@ -155,8 +158,19 @@ function openZapModal(btn: HTMLElement): void {
         () => {
           status.textContent = "Waiting for the payment to be confirmed...";
         }
-      )
-    );
+      );
+      if (reply.code === "INVALID_CLAIM") {
+        // The server will never accept this token, so its amount must not be paid (again).
+        memory.remove(claimToken);
+        if (intent?.claimToken === claimToken) {
+          intent = null;
+          sub.textContent = "This payment request is no longer valid. Close and reopen this window for a new one.";
+          qr.hidden = true;
+          row1.remove();
+        }
+      }
+      return reply;
+    });
     claiming = false;
     if (result.intent) memory.remove(result.intent.claimToken);
     status.textContent = result.ok ? "Zap confirmed! Thank you!" : `Error: ${result.error}`;
@@ -165,7 +179,7 @@ function openZapModal(btn: HTMLElement): void {
   const showPayment = (ready: StoredIntent) => {
     intent = ready;
     // The QR, the text and the links all use the address and exact amount of the intent.
-    sub.textContent = `Send exactly ${ready.amountXno} XNO to ${ready.recipientAddress} before ${new Date(ready.expiresAt * 1000).toLocaleTimeString()}`;
+    sub.textContent = `Send exactly ${rawToXno(ready.amountRaw)} XNO to ${ready.recipientAddress} before ${new Date(ready.expiresAt * 1000).toLocaleTimeString()}`;
     qr.src = `${endpoint}/api/qr?amountRaw=${encodeURIComponent(ready.amountRaw)}`;
     qr.hidden = false;
 
@@ -212,21 +226,16 @@ function openZapModal(btn: HTMLElement): void {
       ? "Your last payment has not been claimed yet. Press Verify Zap Hash to claim it."
       : "";
     status.textContent = "Preparing payment...";
-    const reusable = memory.payable(endpoint, address, amountXno);
-    const pending = reusable
-      ? Promise.resolve(reusable)
-      : requestIntent(endpoint, amountXno, address).then((reply) => {
-          const fresh: StoredIntent = {
-            ...reply,
-            recipientAddress: address,
-            endpoint,
-            requestedXno: amountXno,
-          };
-          memory.put(fresh);
-          return fresh;
-        });
-    pending.then(
-      (ready) => {
+    // Always a new amount: after a restart the server may no longer accept a stored one.
+    requestIntent(endpoint, amountXno, address).then(
+      (reply) => {
+        const ready: StoredIntent = {
+          ...reply,
+          recipientAddress: address,
+          endpoint,
+          requestedXno: amountXno,
+        };
+        memory.put(ready);
         // A claim may already be running with the hash of an earlier payment.
         if (!claiming) status.textContent = idleText;
         showPayment(ready);

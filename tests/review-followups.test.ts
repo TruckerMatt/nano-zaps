@@ -1,9 +1,11 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
+import { build } from "esbuild";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildZapRequest, generateNostrKeyPair, signNostrEvent } from "../src/nostr";
 import { createNanoZapServer, type NanoZapServerInstance } from "../src/server";
@@ -85,8 +87,7 @@ describe("1: closing the widget does not lose the claim", () => {
     requestedXno: "0.05",
     claimToken: "token",
     recipientAddress: CREATOR_ADDR,
-    amountRaw: "1",
-    amountXno: "1",
+    amountRaw: (xnoToRaw("0.05") + 7n).toString(),
     expiresAt: 10_000,
     ...extra,
   });
@@ -96,29 +97,41 @@ describe("1: closing the widget does not lose the claim", () => {
     return { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => void data.set(k, v) };
   }
 
-  it("offers an intent for payment only while there is time, and for claiming a while longer", () => {
+  it("keeps an intent for claiming until a while after it expires", () => {
     const storage = fakeStorage();
     new IntentMemory(storage, () => 9000).put(stored());
-    const at = (now: number) => {
-      const memory = new IntentMemory(storage, () => now);
-      return [
-        memory.payable("https://zaps.test", CREATOR_ADDR, "0.05") !== undefined,
-        memory.claimable("https://zaps.test", CREATOR_ADDR).length,
-      ];
-    };
-    expect(at(9000)).toEqual([true, 1]);
-    expect(at(9800)).toEqual([false, 1]);
-    expect(at(13_000)).toEqual([false, 1]);
-    expect(at(13_600)).toEqual([false, 0]);
+    const at = (now: number) =>
+      new IntentMemory(storage, () => now).claimable("https://zaps.test", CREATOR_ADDR).length;
+    expect([9000, 9800, 13_000, 13_600].map(at)).toEqual([1, 1, 1, 0]);
 
     const memory = new IntentMemory(storage, () => 9000);
     expect(memory.claimable("https://other.test", CREATOR_ADDR)).toEqual([]);
-    expect(memory.payable("https://zaps.test", CREATOR_ADDR, "1")).toBeUndefined();
     memory.put(stored({ txHash: "A".repeat(64) }));
-    expect(memory.payable("https://zaps.test", CREATOR_ADDR, "0.05")).toBeUndefined();
     expect(memory.claimable("https://zaps.test", CREATOR_ADDR)).toHaveLength(1);
     memory.remove("token");
     expect(new IntentMemory(storage, () => 9000).claimable("https://zaps.test", CREATOR_ADDR)).toEqual([]);
+  });
+
+  it("ignores stored intents whose amount is not the requested one", () => {
+    const requested = xnoToRaw("0.05");
+    const good = stored();
+    const amounts = ["", "x", "-1", (requested - 1n).toString(), (requested + 10n ** 15n).toString()];
+    const saved = [
+      ...amounts.map((amountRaw) => stored({ claimToken: "bad", amountRaw })),
+      stored({ claimToken: "bad", requestedXno: "many" }),
+      good,
+    ];
+    const memory = new IntentMemory(fakeStorage({ "nano-zaps:intents:v1": JSON.stringify(saved) }), () => 9000);
+    expect(memory.claimable("https://zaps.test", CREATOR_ADDR)).toEqual([good]);
+  });
+
+  it("does not forget a paid intent when the widget is opened many times", () => {
+    const memory = new IntentMemory(null, () => 9000);
+    memory.put(stored({ claimToken: "paid", txHash: "A".repeat(64) }));
+    for (let i = 0; i < 50; i++) memory.put(stored({ claimToken: `t${i}` }));
+    const tokens = memory.claimable("https://zaps.test", CREATOR_ADDR).map((i) => i.claimToken);
+    expect(tokens).toHaveLength(20);
+    expect(tokens.slice(0, 2)).toEqual(["paid", "t49"]);
   });
 
   it("works with damaged, full or missing storage", () => {
@@ -178,7 +191,7 @@ describe("1: closing the widget does not lose the claim", () => {
     }
   }
 
-  function loadPage(storage: IntentStorage, fetchImpl: typeof fetch) {
+  function loadPage(storage: IntentStorage, fetchImpl: typeof fetch, nano?: unknown) {
     const button = new FakeElement("button");
     button.dataset = { nanoAddress: CREATOR_ADDR, zapAmount: "0.05", zapEndpoint: "https://zaps.test" };
     const body = new FakeElement("body");
@@ -192,7 +205,7 @@ describe("1: closing the widget does not lose the claim", () => {
       addEventListener: () => {},
       removeEventListener: () => {},
     };
-    const window = { location: { origin: "https://blog.test" }, sessionStorage: storage };
+    const window = { location: { origin: "https://blog.test" }, sessionStorage: storage, nano };
     vm.runInNewContext(readFileSync("dist/widget/embed.js", "utf8"), {
       window,
       document,
@@ -209,48 +222,131 @@ describe("1: closing the widget does not lose the claim", () => {
     };
   }
 
-  it("claims with the first intent after the widget was closed or the page reloaded", async () => {
-    const storage = fakeStorage();
+  /** A server with real amount and token rules; `restart` makes it forget the key of its tokens. */
+  function fakeServer() {
     const submitted: string[] = [];
+    const payments = new Map<string, string>();
+    let valid = new Map<string, string>();
     let issued = 0;
-    const amountRaw = (xnoToRaw("0.05") + 7n).toString();
+    const amount = (n: number) => (xnoToRaw("0.05") + BigInt(n)).toString();
     const fetchImpl = (async (url: string, init: RequestInit) => {
       if (url.endsWith("/intent")) {
         issued++;
+        valid.set(`token-${issued}`, amount(issued));
         return Response.json({
           claimToken: `token-${issued}`,
           recipientAddress: CREATOR_ADDR,
-          amountRaw,
+          amountRaw: amount(issued),
           expiresAt: nowSec() + 3600,
         });
       }
-      submitted.push((JSON.parse(String(init.body)) as { claimToken: string }).claimToken);
-      return Response.json({ ok: true });
+      const { claimToken, txHash } = JSON.parse(String(init.body)) as { claimToken: string; txHash: string };
+      submitted.push(claimToken);
+      const code = !valid.has(claimToken)
+        ? "INVALID_CLAIM"
+        : valid.get(claimToken) !== payments.get(txHash)
+          ? "AMOUNT_MISMATCH"
+          : undefined;
+      return code ? Response.json({ error: code, code }, { status: 400 }) : Response.json({ ok: true });
     }) as unknown as typeof fetch;
+    return { fetchImpl, submitted, payments, amount, restart: () => void (valid = new Map()) };
+  }
 
+  const HASH = "A".repeat(64);
+  const textOf = (modal: FakeElement) => modal.all().map((e) => e.textContent).join("\n");
+  const hashInputOf = (modal: FakeElement) =>
+    modal.all().find((e) => e.tag === "input" && String((e as any).placeholder).includes("block hash"))!;
+  const ready = (modal: FakeElement) =>
+    vi.waitFor(() => expect(modal.byText("WebNano Web")).toBeDefined());
+
+  /** The amounts in the text, the payment link and the QR code. */
+  function shownAmounts(modal: FakeElement): string[] {
+    const text = /Send exactly (\S+) XNO/.exec(textOf(modal))![1];
+    const link = new URL((modal.byText("WebNano Web") as any).href).searchParams.get("amountRaw")!;
+    const src = (modal.all().find((e) => e.tag === "img") as any).src as string;
+    return [xnoToRaw(text).toString(), link, new URL(src).searchParams.get("amountRaw")!];
+  }
+
+  it("asks for a new amount on each opening, and claims a payment of an earlier one", async () => {
+    const storage = fakeStorage();
+    const { fetchImpl, submitted, payments, amount } = fakeServer();
     const page = loadPage(storage, fetchImpl);
     const first = page.open();
-    await vi.waitFor(() => expect(first.byText("WebNano Web")).toBeDefined());
-    const text = first.all().map((e) => e.textContent).join("\n");
-    expect(text).toContain(`Send exactly ${rawToXno(amountRaw)} XNO`);
-    expect(text).toMatch(/before .*\d/);
+    await ready(first);
+    expect(textOf(first)).toMatch(/before .*\d/);
+    expect(shownAmounts(first)).toEqual(Array(3).fill(amount(1)));
+    payments.set(HASH, amount(1));
     first.byText("Close").listeners.click({});
 
-    for (const reopened of [page.open(), loadPage(storage, fetchImpl).open()]) {
-      await vi.waitFor(() => expect(reopened.byText("WebNano Web")).toBeDefined());
-    }
-    expect(issued).toBe(1);
+    const again = page.open();
+    await ready(again);
+    expect(shownAmounts(again)).toEqual(Array(3).fill(amount(2)));
 
     const last = loadPage(storage, fetchImpl).open();
-    last.all().find((e) => e.tag === "input" && String((e as any).placeholder).includes("block hash"))!.value =
-      "A".repeat(64);
+    await ready(last);
+    expect(shownAmounts(last)).toEqual(Array(3).fill(amount(3)));
+    hashInputOf(last).value = HASH;
     await last.byText("Verify Zap Hash").listeners.click({});
-    expect(submitted).toEqual(["token-1"]);
+    expect(submitted).toEqual(["token-3", "token-2", "token-1"]);
     expect(last.byText("Zap confirmed! Thank you!")).toBeDefined();
+    expect(storage.getItem("nano-zaps:intents:v1")).not.toContain("token-1");
+  });
 
-    // A claimed intent is not offered again.
-    loadPage(storage, fetchImpl).open();
-    await vi.waitFor(() => expect(issued).toBe(2));
+  it("recovers a payment whose claim was interrupted", async () => {
+    const storage = fakeStorage();
+    const { fetchImpl, submitted, payments, amount } = fakeServer();
+    const nano = {
+      send: async (p: { amountRaw: string }) => {
+        payments.set(HASH, p.amountRaw);
+        return { hash: HASH };
+      },
+    };
+    // The page is closed while the claim is still waiting for its reply.
+    const hanging = ((url: string, init: RequestInit) =>
+      url.endsWith("/submit") ? new Promise(() => {}) : fetchImpl(url, init)) as unknown as typeof fetch;
+    const first = loadPage(storage, hanging, nano).open();
+    await ready(first);
+    void first.byText("1-Click WebNano Zap").listeners.click({});
+    await vi.waitFor(() => expect(storage.getItem("nano-zaps:intents:v1")).toContain(HASH));
+
+    const next = loadPage(storage, fetchImpl).open();
+    await ready(next);
+    expect(shownAmounts(next)).toEqual(Array(3).fill(amount(2)));
+    expect(textOf(next)).toContain("has not been claimed yet");
+    expect(hashInputOf(next).value).toBe(HASH);
+    await next.byText("Verify Zap Hash").listeners.click({});
+    expect(submitted).toEqual(["token-1"]);
+    expect(next.byText("Zap confirmed! Thank you!")).toBeDefined();
+  });
+
+  it("drops intents the server no longer accepts", async () => {
+    const storage = fakeStorage();
+    const { fetchImpl, submitted, payments, amount, restart } = fakeServer();
+    const open = async () => {
+      const modal = loadPage(storage, fetchImpl).open();
+      await ready(modal);
+      return modal;
+    };
+    const verify = async (modal: FakeElement) => {
+      submitted.length = 0;
+      hashInputOf(modal).value = HASH;
+      await modal.byText("Verify Zap Hash").listeners.click({});
+      return submitted;
+    };
+    const first = await open();
+    payments.set(HASH, amount(1));
+    restart();
+
+    // After the restart the old amount is not offered again.
+    const second = await open();
+    expect(shownAmounts(second)).toEqual(Array(3).fill(amount(2)));
+    expect(await verify(second)).toEqual(["token-2", "token-1"]);
+    expect(await verify(second)).toEqual(["token-2"]);
+
+    // A window that was open during the restart stops asking for the dead amount.
+    await verify(first);
+    expect(textOf(first)).toContain("no longer valid");
+    expect(textOf(first)).not.toContain("Send exactly");
   });
 });
 
@@ -384,15 +480,103 @@ describe("4: one server per state file", () => {
     won[0].release();
   });
 
+  it("keeps a live lock fresh, so that it is not taken for abandoned", async () => {
+    const stateFile = tempFile();
+    const path = `${stateFile}.lock`;
+    const lock = await acquireStateLock(stateFile, { heartbeatMs: 10 });
+    cleanups.push(() => lock.release());
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(path, old, old);
+    await vi.waitFor(() => expect(Date.now() - statSync(path).mtimeMs).toBeLessThan(10_000));
+    await expect(acquireStateLock(stateFile)).rejects.toThrow(/in use/);
+    lock.assertHeld();
+  });
+
+  it("notices the loss of the lock by itself, once, but not an unreadable file", async () => {
+    for (const lose of [(p: string) => writeFileSync(p, holder(process.ppid)), (p: string) => rmSync(p)]) {
+      const stateFile = tempFile();
+      const path = `${stateFile}.lock`;
+      const onLost = vi.fn();
+      const lock = await acquireStateLock(stateFile, { heartbeatMs: 10, onLost });
+      const ours = readFileSync(path, "utf8");
+      writeFileSync(path, "");
+      expect(() => lock.assertHeld()).toThrow(/Lost the lock/);
+      expect(onLost).not.toHaveBeenCalled();
+      writeFileSync(path, ours);
+      lock.assertHeld();
+
+      lose(path);
+      await vi.waitFor(() => expect(onLost).toHaveBeenCalled());
+      expect(() => lock.assertHeld()).toThrow(/Lost the lock/);
+      lock.release();
+      expect(onLost).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("ends the command with an error once another server has taken over", async () => {
+    // Bundled inside node_modules, where the packages it imports are found.
+    const dir = mkdtempSync(join("node_modules", ".nano-zaps-cli-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const cli = join(dir, "cli.mjs");
+    await build({
+      entryPoints: ["src/cli.ts"],
+      outfile: cli,
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      packages: "external",
+      logLevel: "silent",
+    });
+    const ledger = new TestLedger();
+    const rpc = http.createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      res.end(await (await ledger.fetch("", { body })).text());
+    });
+    await new Promise<void>((resolve) => rpc.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => void rpc.close());
+    const rpcUrl = `http://127.0.0.1:${(rpc.address() as AddressInfo).port}`;
+    const stateFile = tempFile();
+    const args = [cli, "serve", "--nano", CREATOR_ADDR, "--rpc-url", rpcUrl, "--port", "0"];
+    const child = spawn(process.execPath, [...args, "--state-file", stateFile]);
+    let errors = "";
+    child.stderr.on("data", (chunk) => (errors += chunk));
+    const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+    cleanups.push(async () => {
+      child.kill();
+      await exited;
+    });
+    const url = await new Promise<string>((resolve, reject) => {
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        const listening = /Listening on (\S+)\n/.exec((output += chunk));
+        if (listening) resolve(listening[1]);
+      });
+      void exited.then(() => reject(new Error(errors)));
+    });
+    writeFileSync(`${stateFile}.lock`, holder(process.pid));
+    // A claim notices the loss before the next heartbeat. Its connection may end without a reply.
+    const paid = ledger.send(CREATOR_ADDR, xnoToRaw("0.05"));
+    await post({ url } as NanoZapServerInstance, "/api/zaps/submit", { txHash: paid.hash }).catch(() => {});
+    expect(await exited).toBe(1);
+    expect(errors.match(/Lost the lock/g)).toHaveLength(1);
+  }, 15_000);
+
   it("stops writing once another server has taken over", async () => {
     const stateFile = tempFile();
     const ledger = new TestLedger();
-    const server = await startServer(ledger, { stateFile });
+    const onStateLockLost = vi.fn();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const server = await startServer(ledger, { stateFile, onStateLockLost });
     const other = JSON.stringify({ id: "other", pid: process.ppid, host: hostname() });
     writeFileSync(`${stateFile}.lock`, other);
     const paid = ledger.send(CREATOR_ADDR, xnoToRaw("0.05"));
-    expect((await post(server, "/api/zaps/submit", { txHash: paid.hash })).status).toBe(500);
+    for (let i = 0; i < 2; i++) {
+      expect((await post(server, "/api/zaps/submit", { txHash: paid.hash })).status).toBe(500);
+    }
     expect(server.store.has(paid.hash)).toBe(false);
+    expect(onStateLockLost).toHaveBeenCalledTimes(1);
+    expect(errors.mock.calls.flat()).toEqual([expect.stringMatching(/Lost the lock .*can no longer record claims/)]);
     await server.close();
     expect(readFileSync(`${stateFile}.lock`, "utf8")).toBe(other);
   });
@@ -429,7 +613,7 @@ describe("5: damaged journal lines", () => {
 });
 
 describe("6: the widget checks the server's amount", () => {
-  it("rejects amounts outside the requested range and writes the text itself", async () => {
+  it("rejects amounts outside the requested range and drops the server's text", async () => {
     const requested = xnoToRaw("0.05");
     const ask = (amountRaw: bigint) =>
       requestIntent("http://zaps.test", "0.05", CREATOR_ADDR, {
@@ -446,8 +630,12 @@ describe("6: the widget checks the server's amount", () => {
     for (const bad of [requested - 1n, requested + 10n ** 15n, requested * 100n]) {
       await expect(ask(bad)).rejects.toThrow(/different amount/);
     }
-    expect((await ask(requested)).amountXno).toBe("0.05");
-    expect((await ask(requested + 10n ** 15n - 1n)).amountXno).toBe("0.050000000000000999999999999999");
+    for (const good of [requested, requested + 10n ** 15n - 1n]) {
+      const reply = await ask(good);
+      expect(reply.amountRaw).toBe(good.toString());
+      // The server's own text is not passed on, so nothing can show it.
+      expect(reply).not.toHaveProperty("amountXno");
+    }
   });
 });
 
