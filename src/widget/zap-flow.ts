@@ -1,12 +1,17 @@
 // Payment steps of the widget, free of DOM code so that they can be tested.
 
+import { INTENT_OFFSET_UNIT, rawToXno, xnoToRaw } from "../units";
+
 const RETRY_CODES = new Set(["NOT_CONFIRMED", "RPC_ERROR"]);
 
 export interface ZapIntentReply {
   claimToken: string;
   recipientAddress: string;
   amountRaw: string;
+  /** Derived from amountRaw here, never taken from the server. */
   amountXno: string;
+  /** Unix time by which the payment must be made. */
+  expiresAt: number;
 }
 
 export interface FlowDeps {
@@ -52,14 +57,27 @@ export async function requestIntent(
   if (
     typeof reply.claimToken !== "string" ||
     typeof reply.recipientAddress !== "string" ||
-    !/^\d{1,39}$/.test(reply.amountRaw)
+    typeof reply.amountRaw !== "string" ||
+    !/^\d{1,39}$/.test(reply.amountRaw) ||
+    typeof reply.expiresAt !== "number"
   ) {
     throw new Error("Unexpected reply from the zap server");
   }
   if (!sameAddress(reply.recipientAddress, expectedAddress)) {
     throw new Error("The zap server uses a different Nano address than this page. Not paying.");
   }
-  return reply;
+  const amountRaw = BigInt(reply.amountRaw);
+  const requestedRaw = xnoToRaw(amountXno);
+  if (amountRaw < requestedRaw || amountRaw >= requestedRaw + INTENT_OFFSET_UNIT) {
+    throw new Error("The zap server asks for a different amount than this page. Not paying.");
+  }
+  return {
+    claimToken: reply.claimToken,
+    recipientAddress: reply.recipientAddress,
+    amountRaw: reply.amountRaw,
+    amountXno: rawToXno(amountRaw),
+    expiresAt: reply.expiresAt,
+  };
 }
 
 /** WebNano web wallet payment link. */
@@ -72,24 +90,36 @@ export function webNanoPayUrl(webnanoUrl: string, intent: ZapIntentReply): strin
   return `${webnanoUrl}/?${query.toString()}`;
 }
 
-/** Claims a payment, waiting for the block to be confirmed. */
+export interface ClaimResult {
+  ok: boolean;
+  error?: string;
+  code?: string;
+}
+
+/**
+ * Claims a payment, waiting for the block to be confirmed. Safe to repeat: the server answers
+ * the same token and hash with the stored zap, so a lost reply does not look like a failure.
+ */
 export async function claimZap(
   endpoint: string,
   payload: { txHash: string; claimToken: string; senderName?: string; memo?: string },
   onWaiting: () => void = () => {},
   deps: FlowDeps = browserDeps,
   maxAttempts = 20
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<ClaimResult> {
   let error = "Network error";
+  let code: string | undefined;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let retry = true;
     try {
       const { status, data } = await postJson(deps, `${endpoint}/api/zaps/submit`, payload);
       if (status === 200) return { ok: true };
       error = typeof data.error === "string" ? data.error : `HTTP ${status}`;
-      retry = status === 429 || RETRY_CODES.has(String(data.code));
+      code = typeof data.code === "string" ? data.code : undefined;
+      retry = status === 429 || status >= 500 || RETRY_CODES.has(String(data.code));
     } catch {
       error = "Network error";
+      code = undefined;
     }
     if (!retry) break;
     if (attempt < maxAttempts) {
@@ -97,5 +127,21 @@ export async function claimZap(
       await deps.sleep(Math.min(5000, 1000 * attempt));
     }
   }
-  return { ok: false, error };
+  return { ok: false, error, code };
+}
+
+/** Claims with the first intent whose amount matches the payment. */
+export async function claimWithAny<T extends { claimToken: string }>(
+  intents: T[],
+  claim: (intent: T) => Promise<ClaimResult>
+): Promise<ClaimResult & { intent?: T }> {
+  let first: ClaimResult | undefined;
+  for (const intent of intents) {
+    const result = await claim(intent);
+    if (result.ok) return { ...result, intent };
+    first ??= result;
+    // Any other error is about the payment itself, so another token would not help.
+    if (result.code !== "AMOUNT_MISMATCH" && result.code !== "INVALID_CLAIM") return result;
+  }
+  return first ?? { ok: false, error: "No open payment to claim" };
 }

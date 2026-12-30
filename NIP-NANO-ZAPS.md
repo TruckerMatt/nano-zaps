@@ -74,8 +74,8 @@ Signed by a verifier service (or the creator) **after** confirming the Nano send
 Nano blocks are public, so a block hash alone does not show who paid. A verifier **must not** attach a name, message, target event or Nostr identity to a payment on the strength of its hash.
 
 1. **Intent.** Before paying, the client asks the verifier for an intent. The verifier returns the exact amount to pay, which is the requested amount plus a random part from 1 to 10^15 - 1 raw, and a secret claim token bound to that amount, the recipient and the issue time. The client must not be able to choose the random part.
-2. **Request.** If a `kind: 9736` request is used, it is signed after the intent is issued. Its `amount` tag **must** equal the intent's exact amount, and its `created_at` must be no more than 5 minutes before the intent. Each request event id is used once. The serialized request **must** fit the receipt's `description` tag (2048 characters), and contains only the seven NIP-01 fields.
-3. **Claim.** The client submits the block hash with the claim token. The payment must match the exact amount and must have been made while the intent was valid.
+2. **Request.** If a `kind: 9736` request is used, it is signed after the intent is issued. Its `amount` tag **must** equal the intent's exact amount, written without leading zeros, and its `created_at` must be no more than 5 minutes before the intent. Each request event id is used once. The serialized request **must** fit the receipt's `description` tag (2048 characters), and contains only the seven NIP-01 fields.
+3. **Claim.** The client submits the block hash with the claim token. The payment must match the exact amount and must have been made while the intent was valid. Repeating a successful claim with the same token and block hash should return the same result and have no other effect, because the first reply may have been lost.
 4. **No proof.** A payment that matches no intent may be shown anonymously. Text supplied with it **must** be dropped. A payment whose amount is not a multiple of 10^15 raw should be refused without its token, because it belongs to someone else's intent.
 
 ---

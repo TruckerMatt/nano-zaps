@@ -1,6 +1,8 @@
 // Transparent OBS Browser Source alert overlay.
 // STRICT XSS HYGIENE: uses document.createElement + textContent exclusively (zero innerHTML).
 
+import { displayXno } from "../units";
+
 interface ZapAlertPayload {
   txHash?: string;
   amountXno?: string;
@@ -13,6 +15,14 @@ const ALERT_DURATION_MS = 6500;
 const root = document.getElementById("alert-root");
 const queue: ZapAlertPayload[] = [];
 let showing = false;
+
+function formatAmount(amountXno: unknown): string {
+  try {
+    return displayXno(String(amountXno));
+  } catch {
+    return "?";
+  }
+}
 
 function formatSender(payload: ZapAlertPayload): string {
   if (typeof payload.senderName === "string" && payload.senderName.trim()) {
@@ -47,7 +57,7 @@ function showNext(): void {
 
   const amtSpan = document.createElement("span");
   amtSpan.className = "zap-amount";
-  amtSpan.textContent = `${typeof next.amountXno === "string" ? next.amountXno.slice(0, 32) : "?"} XNO`;
+  amtSpan.textContent = `${formatAmount(next.amountXno)} XNO`;
 
   headline.append(senderSpan, amtSpan);
   card.append(badge, headline);

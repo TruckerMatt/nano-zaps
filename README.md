@@ -64,13 +64,19 @@ Receipts are signed only when both `NOSTR_VERIFIER_PRIVKEY` and `--pubkey` are s
 
 1. `POST /api/zaps/intent` with `{"amountXno":"0.05"}` returns `amountRaw` (the requested amount plus a random part below 10^15 raw), `claimToken`, `nanoUri` and `expiresAt` (1 hour). Amounts may have at most 15 decimal places.
 2. Pay exactly `amountRaw`. A wallet that rounds the amount breaks the link to the token.
-3. `POST /api/zaps/submit` with `{"txHash":"...","claimToken":"...","senderName":"...","memo":"..."}`. While the block is unconfirmed the reply has code `NOT_CONFIRMED`; try again.
+3. `POST /api/zaps/submit` with `{"txHash":"...","claimToken":"...","senderName":"...","memo":"..."}`. While the block is unconfirmed the reply has code `NOT_CONFIRMED`; try again. Repeating a successful claim with the same token and hash returns the stored zap with `"repeated": true` and shows no second alert.
 
 A payment without a claim token is shown anonymously, and any name or message sent with it is dropped. A payment whose amount has a random part is refused without its token (`CLAIM_REQUIRED`). Keep the token secret: whoever holds it can claim the payment.
+
+The widget keeps its tokens in `sessionStorage`, so it can be closed and opened again, or the page reloaded, before a tip is claimed. Closing the browser tab loses them. Scripts on the embedding page can read them.
+
+The overlay leaves the random part out of the amounts it shows; the API returns exact amounts.
 
 ## State File
 
 Claims are kept in `./nano-zaps.zaps-state.json` unless `--state-file` says otherwise, with new claims appended to `<file>.journal`. Keep both files together and private: they also hold the key that signs claim tokens. A damaged history row is skipped with a warning and its hash stays claimed.
+
+Only one server can use a state file: it holds `<file>.lock` while it runs, and a second one refuses to start. Give each server its own `--state-file`. After a crash the next start takes the lock over, at once if the old process is gone, otherwise within 15 seconds. `ZapReplayStore` used directly from code does not lock; use `acquireStateLock` for that.
 
 With `--state-file none` claims are lost on restart, so payments made before the start are refused. After 500,000 claims the oldest tenth is forgotten, and blocks from that period are refused.
 

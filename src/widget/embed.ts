@@ -1,7 +1,8 @@
 // Zero-dependency embeddable "Zap with Nano" button widget.
 // STRICT XSS HYGIENE: uses DOM APIs + textContent exclusively (zero innerHTML).
 
-import { claimZap, requestIntent, webNanoPayUrl, type ZapIntentReply } from "./zap-flow";
+import { IntentMemory, type StoredIntent } from "./intent-store";
+import { claimWithAny, claimZap, requestIntent, webNanoPayUrl } from "./zap-flow";
 
 interface WindowNanoProvider {
   send(params: { to: string; amountRaw: string }): Promise<{ hash?: string }>;
@@ -15,6 +16,17 @@ const DEFAULT_WEBNANO_URL = "https://webnano-wallet.betatestermatt.workers.dev";
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 const NANO_ADDR_RE = /^(?:nano|xrb)_[13][13-9a-km-uw-z]{59}$/;
 const XNO_AMT_RE = /^\d{1,12}(?:\.\d{1,30})?$/;
+
+function openIntentMemory(): IntentMemory {
+  try {
+    return new IntentMemory(window.sessionStorage);
+  } catch {
+    // Reading the property itself throws when the browser blocks storage.
+    return new IntentMemory(null);
+  }
+}
+
+const memory = openIntentMemory();
 
 let activeCloseModal: (() => void) | null = null;
 
@@ -117,33 +129,43 @@ function openZapModal(btn: HTMLElement): void {
   const row1 = document.createElement("div");
   row1.className = "nz-row";
 
-  let intent: ZapIntentReply | null = null;
+  let intent: StoredIntent | null = null;
   let claiming = false;
 
   const claim = async (hash: string) => {
-    if (!intent || claiming) return;
+    if (claiming) return;
+    // The payment may belong to an intent from before the widget was closed.
+    const open = memory.claimable(endpoint, address);
+    const candidates = intent ? [intent, ...open.filter((i) => i.claimToken !== intent!.claimToken)] : open;
+    if (candidates.length === 0) {
+      status.textContent = "The payment is not ready yet.";
+      return;
+    }
     claiming = true;
     status.textContent = "Verifying on-chain...";
-    const result = await claimZap(
-      endpoint,
-      {
-        txHash: hash,
-        claimToken: intent.claimToken,
-        senderName: nameInput.value.trim() || undefined,
-        memo: memoInput.value.trim() || undefined,
-      },
-      () => {
-        status.textContent = "Waiting for the payment to be confirmed...";
-      }
+    const result = await claimWithAny(candidates, ({ claimToken }) =>
+      claimZap(
+        endpoint,
+        {
+          txHash: hash,
+          claimToken,
+          senderName: nameInput.value.trim() || undefined,
+          memo: memoInput.value.trim() || undefined,
+        },
+        () => {
+          status.textContent = "Waiting for the payment to be confirmed...";
+        }
+      )
     );
     claiming = false;
+    if (result.intent) memory.remove(result.intent.claimToken);
     status.textContent = result.ok ? "Zap confirmed! Thank you!" : `Error: ${result.error}`;
   };
 
-  const showPayment = (ready: ZapIntentReply) => {
+  const showPayment = (ready: StoredIntent) => {
     intent = ready;
     // The QR, the text and the links all use the address and exact amount of the intent.
-    sub.textContent = `Send exactly ${ready.amountXno} XNO to ${ready.recipientAddress}`;
+    sub.textContent = `Send exactly ${ready.amountXno} XNO to ${ready.recipientAddress} before ${new Date(ready.expiresAt * 1000).toLocaleTimeString()}`;
     qr.src = `${endpoint}/api/qr?amountRaw=${encodeURIComponent(ready.amountRaw)}`;
     qr.hidden = false;
 
@@ -161,6 +183,7 @@ function openZapModal(btn: HTMLElement): void {
           if (res && typeof res.hash === "string" && HEX_64_RE.test(res.hash)) {
             // Paid: from here on only the claim may be repeated, never the payment.
             hashInput.value = res.hash;
+            memory.put({ ...ready, txHash: res.hash });
             await claim(res.hash);
             return;
           }
@@ -183,10 +206,29 @@ function openZapModal(btn: HTMLElement): void {
   };
 
   if (address) {
+    const unclaimed = memory.claimable(endpoint, address).find((i) => i.txHash);
+    if (unclaimed) hashInput.value = unclaimed.txHash!;
+    const idleText = unclaimed
+      ? "Your last payment has not been claimed yet. Press Verify Zap Hash to claim it."
+      : "";
     status.textContent = "Preparing payment...";
-    requestIntent(endpoint, amountXno, address).then(
+    const reusable = memory.payable(endpoint, address, amountXno);
+    const pending = reusable
+      ? Promise.resolve(reusable)
+      : requestIntent(endpoint, amountXno, address).then((reply) => {
+          const fresh: StoredIntent = {
+            ...reply,
+            recipientAddress: address,
+            endpoint,
+            requestedXno: amountXno,
+          };
+          memory.put(fresh);
+          return fresh;
+        });
+    pending.then(
       (ready) => {
-        status.textContent = "";
+        // A claim may already be running with the hash of an earlier payment.
+        if (!claiming) status.textContent = idleText;
         showPayment(ready);
       },
       (err: unknown) => {
@@ -206,10 +248,6 @@ function openZapModal(btn: HTMLElement): void {
     const hash = hashInput.value.trim();
     if (!HEX_64_RE.test(hash)) {
       status.textContent = "Enter a valid 64-character hex block hash.";
-      return;
-    }
-    if (!intent) {
-      status.textContent = "The payment is not ready yet.";
       return;
     }
     await claim(hash);
