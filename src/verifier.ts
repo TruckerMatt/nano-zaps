@@ -1,11 +1,21 @@
-import { computeStateBlockHash, publicKeyToNanoAddress } from "./blake2b";
+import {
+  bytesToHex,
+  computeStateBlockHash,
+  nanoAddressToPublicKey,
+  publicKeyToNanoAddress,
+} from "./blake2b";
+import { hasIntentOffset, type ZapIntent } from "./intent";
+import { tools } from "./nano-web";
 import {
   parseAndValidateZapReceipt,
   parseAndValidateZapRequest,
   sanitizeDisplayText,
+  serializeZapRequest,
 } from "./nostr";
 import type { ZapReplayStore } from "./store";
 import {
+  DEFAULT_MAX_BLOCK_AGE_SEC,
+  HEX_128_RE,
   HEX_64_RE,
   isValidNanoAddress,
   normalizeNanoAddress,
@@ -17,7 +27,9 @@ import {
 } from "./types";
 
 const MAX_RPC_RESPONSE_BYTES = 1024 * 1024;
-const ZERO_HASH = "0".repeat(64);
+/** Allowed difference between this machine's clock and the node's block timestamps. */
+const CLOCK_SKEW_SEC = 60;
+const MAX_REQUEST_SKEW_SEC = 300;
 const RETRIABLE_RPC_RE =
   /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error/i;
 
@@ -64,9 +76,72 @@ async function readJsonWithLimit(res: Response, maxBytes: number): Promise<unkno
   return JSON.parse(new TextDecoder().decode(buf));
 }
 
+interface StateBlockContents {
+  account: string;
+  previous: string;
+  representative: string;
+  balance: string;
+  link: string;
+  link_as_account?: unknown;
+  signature?: unknown;
+}
+
+/** Returns a node's block contents only if they hash to the block that was asked for. */
+function readHashedStateBlock(
+  value: unknown,
+  expectedHash: string,
+  what: "Block" | "Previous block"
+): StateBlockContents {
+  const c = value as (StateBlockContents & { type?: unknown }) | undefined;
+  if (c && typeof c === "object" && what === "Previous block" && c.type !== "state") {
+    throw new ZapVerificationError(
+      "HASH_MISMATCH",
+      "The payer's previous block is not a state block, so the amount cannot be verified"
+    );
+  }
+  if (
+    !c ||
+    typeof c !== "object" ||
+    c.type !== "state" ||
+    typeof c.account !== "string" ||
+    !isValidNanoAddress(c.account) ||
+    typeof c.previous !== "string" ||
+    !HEX_64_RE.test(c.previous) ||
+    typeof c.representative !== "string" ||
+    typeof c.balance !== "string" ||
+    !UINT_RE.test(c.balance) ||
+    typeof c.link !== "string" ||
+    !HEX_64_RE.test(c.link)
+  ) {
+    throw new ZapVerificationError("HASH_MISMATCH", `${what}: malformed state block contents in block_info`);
+  }
+  if (computeStateBlockHash(c) !== expectedHash.toUpperCase()) {
+    throw new ZapVerificationError("HASH_MISMATCH", `${what} contents do not match the block hash`);
+  }
+  return c;
+}
+
+/** True when the block is signed by the account it spends from. */
+function hasValidSignature(c: StateBlockContents): boolean {
+  if (typeof c.signature !== "string" || !HEX_128_RE.test(c.signature)) return false;
+  try {
+    return tools.verifyBlock(bytesToHex(nanoAddressToPublicKey(c.account)!), {
+      account: c.account,
+      previous: c.previous,
+      representative: c.representative,
+      balance: c.balance,
+      link: c.link,
+      signature: c.signature,
+    } as Parameters<typeof tools.verifyBlock>[1]);
+  } catch {
+    return false;
+  }
+}
+
 export interface NanoZapVerifierOptions {
   rpcUrl: string;
   store: ZapReplayStore;
+  /** @deprecated The previous block is always checked; this has no effect. */
   verifyPreviousBalance?: boolean;
   fetchImpl?: typeof fetch;
   nowSeconds?: () => number;
@@ -76,7 +151,6 @@ export interface NanoZapVerifierOptions {
 export class NanoZapVerifier {
   private readonly rpcUrls: string[];
   public readonly store: ZapReplayStore;
-  private readonly verifyPreviousBalance: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly nowSeconds: () => number;
   private readonly rpcTimeoutMs: number;
@@ -90,7 +164,6 @@ export class NanoZapVerifier {
       throw new Error("At least one Nano RPC URL is required");
     }
     this.store = options.store;
-    this.verifyPreviousBalance = options.verifyPreviousBalance === true;
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
     const timeout = options.rpcTimeoutMs ?? 8000;
@@ -148,6 +221,8 @@ export class NanoZapVerifier {
     expectedAmountRaw?: bigint;
     minAmountRaw?: bigint;
     maxBlockAgeSec?: number;
+    /** Refuse blocks first seen before this unix time. */
+    minBlockTimestamp?: number;
   }): Promise<{
     txHash: string;
     recipientAddress: string;
@@ -178,43 +253,9 @@ export class NanoZapVerifier {
     if (info.subtype !== "send") {
       throw new ZapVerificationError("WRONG_SUBTYPE", `Expected send block, got "${String(info.subtype)}"`);
     }
-    const contents = info.contents as
-      | {
-          type?: unknown;
-          account?: unknown;
-          previous?: unknown;
-          representative?: unknown;
-          balance?: unknown;
-          link?: unknown;
-          link_as_account?: unknown;
-        }
-      | undefined;
-    if (
-      !contents ||
-      typeof contents !== "object" ||
-      contents.type !== "state" ||
-      typeof contents.account !== "string" ||
-      typeof contents.previous !== "string" ||
-      !HEX_64_RE.test(contents.previous) ||
-      typeof contents.representative !== "string" ||
-      typeof contents.balance !== "string" ||
-      !UINT_RE.test(contents.balance) ||
-      typeof contents.link !== "string" ||
-      !HEX_64_RE.test(contents.link)
-    ) {
-      throw new ZapVerificationError("HASH_MISMATCH", "Malformed state block contents in block_info");
-    }
-
-    // Recompute canonical 176-byte BLAKE2b state block hash to defeat spoofed RPC responses.
-    const computedHash = computeStateBlockHash({
-      account: contents.account,
-      previous: contents.previous,
-      representative: contents.representative,
-      balance: contents.balance,
-      link: contents.link,
-    });
-    if (!computedHash || computedHash !== txHash) {
-      throw new ZapVerificationError("HASH_MISMATCH", "Block contents hash does not match txHash");
+    const contents = readHashedStateBlock(info.contents, txHash, "Block");
+    if (!hasValidSignature(contents)) {
+      throw new ZapVerificationError("HASH_MISMATCH", "Block is not signed by the sending account");
     }
 
     const recipientFromLink = normalizeNanoAddress(publicKeyToNanoAddress(contents.link));
@@ -232,56 +273,28 @@ export class NanoZapVerifier {
       );
     }
 
-    if (typeof info.amount !== "string" || !UINT_RE.test(info.amount) || BigInt(info.amount) <= 0n) {
-      throw new ZapVerificationError("AMOUNT_MISMATCH", "Invalid or zero block amount");
+    // The amount is the drop in balance from the previous block, never the node's own figure.
+    const prevInfo = await this.postRpc({
+      action: "block_info",
+      json_block: "true",
+      hash: contents.previous.toUpperCase(),
+    });
+    if (typeof prevInfo.error === "string") {
+      throw new ZapVerificationError("RPC_ERROR", `Previous block lookup failed: ${prevInfo.error}`);
     }
-    const amountRaw = BigInt(info.amount);
-
-    // Optional defense-in-depth: cryptographically verify send delta against previous block balance.
-    if (this.verifyPreviousBalance && contents.previous.toUpperCase() !== ZERO_HASH) {
-      const prevInfo = await this.postRpc({
-        action: "block_info",
-        json_block: "true",
-        hash: contents.previous.toUpperCase(),
-      });
-      const prevContents = prevInfo.contents as
-        | {
-            type?: unknown;
-            account?: unknown;
-            previous?: unknown;
-            representative?: unknown;
-            balance?: unknown;
-            link?: unknown;
-          }
-        | undefined;
-      if (
-        !prevContents ||
-        prevContents.type !== "state" ||
-        typeof prevContents.account !== "string" ||
-        !isValidNanoAddress(prevContents.account) ||
-        normalizeNanoAddress(prevContents.account) !== normalizeNanoAddress(contents.account) ||
-        typeof prevContents.previous !== "string" ||
-        typeof prevContents.representative !== "string" ||
-        typeof prevContents.balance !== "string" ||
-        !UINT_RE.test(prevContents.balance) ||
-        typeof prevContents.link !== "string"
-      ) {
-        throw new ZapVerificationError("HASH_MISMATCH", "Unable to verify previous state block");
-      }
-      const prevHash = computeStateBlockHash({
-        account: prevContents.account,
-        previous: prevContents.previous,
-        representative: prevContents.representative,
-        balance: prevContents.balance,
-        link: prevContents.link,
-      });
-      if (prevHash !== contents.previous.toUpperCase()) {
-        throw new ZapVerificationError("HASH_MISMATCH", "Previous block contents hash mismatch");
-      }
-      const delta = BigInt(prevContents.balance) - BigInt(contents.balance);
-      if (delta !== amountRaw) {
-        throw new ZapVerificationError("AMOUNT_MISMATCH", "RPC-reported amount does not match state block balance delta");
-      }
+    const previous = readHashedStateBlock(prevInfo.contents, contents.previous, "Previous block");
+    if (normalizeNanoAddress(previous.account) !== normalizeNanoAddress(contents.account)) {
+      throw new ZapVerificationError("HASH_MISMATCH", "Previous block belongs to another account");
+    }
+    const amountRaw = BigInt(previous.balance) - BigInt(contents.balance);
+    if (amountRaw <= 0n) {
+      throw new ZapVerificationError("WRONG_SUBTYPE", "Block does not send any funds");
+    }
+    if (info.amount !== undefined && info.amount !== amountRaw.toString()) {
+      throw new ZapVerificationError(
+        "AMOUNT_MISMATCH",
+        "RPC-reported amount does not match state block balance delta"
+      );
     }
 
     if (params.expectedAmountRaw !== undefined && amountRaw !== params.expectedAmountRaw) {
@@ -325,6 +338,13 @@ export class NanoZapVerifier {
       }
     }
 
+    if (
+      params.minBlockTimestamp !== undefined &&
+      (blockTimestamp === undefined || blockTimestamp < params.minBlockTimestamp)
+    ) {
+      throw new ZapVerificationError("BLOCK_TOO_OLD", "Block is older than this server can check for replays");
+    }
+
     return {
       txHash,
       recipientAddress: recipientFromLink,
@@ -334,13 +354,25 @@ export class NanoZapVerifier {
     };
   }
 
+  /**
+   * Verifies a payment and claims it once. A name, message, target or Nostr identity
+   * is kept only with proof that it comes from the payer: an `intent` whose claim
+   * token the caller has already checked (see ZapIntentIssuer), or a receipt from an
+   * allowed signer. Without proof the zap is recorded as anonymous, and the payer can
+   * still claim it later.
+   */
   public verifyAndClaimZap(params: {
     txHash: string;
     expectedRecipient: string;
     expectedRecipientPubkey?: string;
     allowedReceiptSigners?: string[];
     minAmountRaw?: bigint;
+    /** Defaults to 3600. */
     maxBlockAgeSec?: number;
+    /** Refuse blocks first seen before this unix time. */
+    minBlockTimestamp?: number;
+    /** Verified intent; its unique amount ties the payment to the caller. */
+    intent?: ZapIntent;
     senderName?: string;
     memo?: string;
     targetEventId?: string;
@@ -375,7 +407,11 @@ export class NanoZapVerifier {
     const normExpectedRecipient = normalizeNanoAddress(params.expectedRecipient);
 
     return this.store.withHashLock(txKey, async () => {
-      if (this.store.has(txKey)) {
+      const intent = params.intent;
+      // Text sent alongside a payment is only trusted from the holder of its intent.
+      const senderName = intent ? sanitizeDisplayText(params.senderName, 64) : undefined;
+      const claimable = !this.store.has(txKey) || this.store.get(txKey)?.anonymous === true;
+      if (!claimable) {
         throw new ZapVerificationError(
           "REPLAY_DETECTED",
           "This Nano block hash has already been claimed as a zap"
@@ -384,8 +420,9 @@ export class NanoZapVerifier {
 
       let expectedAmountRaw: bigint | undefined;
       let senderPubkey: string | undefined;
-      let targetEventId: string | undefined = params.targetEventId?.toLowerCase();
-      let displayMemo = sanitizeDisplayText(params.memo);
+      let targetEventId: string | undefined = intent ? params.targetEventId?.toLowerCase() : undefined;
+      let displayMemo = intent ? sanitizeDisplayText(params.memo) : undefined;
+      let usedRequest: { eventId: string; expiresAt: number } | undefined;
       let signedMemo: string | undefined;
       let signedTargetEventId: string | undefined;
       let validatedReq: NostrEvent | undefined;
@@ -437,9 +474,17 @@ export class NanoZapVerifier {
       }
 
       if (params.zapRequest !== undefined) {
+        if (!intent && !validatedReceipt) {
+          throw new ZapVerificationError(
+            "CLAIM_REQUIRED",
+            "A zap request needs a claimToken: get one from POST /api/zaps/intent before paying"
+          );
+        }
         let req;
         try {
           req = parseAndValidateZapRequest(params.zapRequest);
+          // Keep only the signed fields, and refuse what a receipt could not carry.
+          validatedReq = JSON.parse(serializeZapRequest(params.zapRequest as NostrEvent)) as NostrEvent;
         } catch (err) {
           throw new ZapVerificationError(
             "INVALID_EVENT",
@@ -455,7 +500,7 @@ export class NanoZapVerifier {
         if (expectedAmountRaw !== undefined && BigInt(req.amountRaw) !== expectedAmountRaw) {
           throw new ZapVerificationError("AMOUNT_MISMATCH", "Zap request amount mismatches receipt");
         }
-        if (senderPubkey && req.senderPubkey !== senderPubkey) {
+        if (validatedReceipt && req.senderPubkey !== senderPubkey) {
           throw new ZapVerificationError("INVALID_EVENT", "Zap request sender mismatches receipt");
         }
         if (validatedReceipt && req.targetEventId !== signedTargetEventId) {
@@ -470,8 +515,35 @@ export class NanoZapVerifier {
         signedTargetEventId = req.targetEventId;
         signedMemo = req.memo;
         targetEventId = req.targetEventId ?? targetEventId;
-        displayMemo = req.memo ?? displayMemo;
-        validatedReq = params.zapRequest as NostrEvent;
+        // Next to a trusted receipt the request is only cross-checked: the receipt's text stands.
+        if (!validatedReceipt) displayMemo = req.memo ?? displayMemo;
+        if (intent) {
+          const now = this.nowSeconds();
+          if (req.createdAt < intent.issuedAt - MAX_REQUEST_SKEW_SEC || req.createdAt > now + MAX_REQUEST_SKEW_SEC) {
+            throw new ZapVerificationError("INVALID_EVENT", "Zap request was not made for this payment");
+          }
+          if (this.store.hasUsedRequest(req.eventId)) {
+            throw new ZapVerificationError("REPLAY_DETECTED", "This zap request has already been used");
+          }
+          const maxAge = params.maxBlockAgeSec ?? DEFAULT_MAX_BLOCK_AGE_SEC;
+          usedRequest = {
+            eventId: req.eventId,
+            expiresAt: intent.expiresAt + maxAge + 2 * MAX_REQUEST_SKEW_SEC,
+          };
+        }
+      }
+
+      if (intent) {
+        if (normalizeNanoAddress(intent.recipientAddress) !== normExpectedRecipient) {
+          throw new ZapVerificationError("INVALID_CLAIM", "Claim token is for another recipient");
+        }
+        if (expectedAmountRaw !== undefined && expectedAmountRaw !== BigInt(intent.amountRaw)) {
+          throw new ZapVerificationError(
+            "AMOUNT_MISMATCH",
+            "Zap request or receipt amount must equal the amount of the claim token"
+          );
+        }
+        expectedAmountRaw = BigInt(intent.amountRaw);
       }
 
       const verified = await this.verifyOnChainSend({
@@ -479,8 +551,31 @@ export class NanoZapVerifier {
         expectedRecipient: normExpectedRecipient,
         expectedAmountRaw,
         minAmountRaw: params.minAmountRaw,
-        maxBlockAgeSec: params.maxBlockAgeSec,
+        maxBlockAgeSec: params.maxBlockAgeSec ?? DEFAULT_MAX_BLOCK_AGE_SEC,
+        minBlockTimestamp: Math.max(params.minBlockTimestamp ?? 0, this.store.minBlockTimestamp),
       });
+
+      if (intent) {
+        // The payment must come after the intent, or a seen payment could be matched to a new one.
+        const paidAt = verified.blockTimestamp!;
+        if (paidAt < intent.issuedAt - CLOCK_SKEW_SEC || paidAt > intent.expiresAt + CLOCK_SKEW_SEC) {
+          throw new ZapVerificationError("INVALID_CLAIM", "Payment was not made while the claim token was valid");
+        }
+      }
+      const proven = Boolean(intent || (validatedReceipt && (senderPubkey || displayMemo)));
+      if (!proven && this.store.has(txKey)) {
+        throw new ZapVerificationError(
+          "REPLAY_DETECTED",
+          "This Nano block hash has already been claimed as a zap"
+        );
+      }
+      if (!proven && !validatedReceipt && hasIntentOffset(verified.amountRaw)) {
+        // Its payer holds a claim token; do not let someone else use up the alert.
+        throw new ZapVerificationError(
+          "CLAIM_REQUIRED",
+          "This payment belongs to a zap intent and can only be claimed with its claimToken"
+        );
+      }
 
       if (!validatedReceipt && params.onBuildReceipt) {
         validatedReceipt = params.onBuildReceipt({
@@ -493,6 +588,8 @@ export class NanoZapVerifier {
           memo: validatedReq ? signedMemo : undefined,
           zapRequest: validatedReq,
         });
+        // Never store or publish a receipt that this library would refuse to read back.
+        parseAndValidateZapReceipt(validatedReceipt);
       }
 
       const record: VerifiedZapRecord = {
@@ -500,9 +597,7 @@ export class NanoZapVerifier {
         recipientAddress: verified.recipientAddress,
         ...(recipientPubkey ? { recipientPubkey } : {}),
         ...(senderPubkey ? { senderPubkey } : {}),
-        ...(sanitizeDisplayText(params.senderName, 64)
-          ? { senderName: sanitizeDisplayText(params.senderName, 64) }
-          : {}),
+        ...(senderName ? { senderName } : {}),
         ...(targetEventId ? { targetEventId } : {}),
         amountRaw: verified.amountRaw.toString(),
         amountXno: verified.amountXno,
@@ -510,9 +605,13 @@ export class NanoZapVerifier {
         verifiedAt: this.nowSeconds(),
         ...(verified.blockTimestamp !== undefined ? { blockTimestamp: verified.blockTimestamp } : {}),
         ...(validatedReceipt ? { receipt: validatedReceipt } : {}),
+        ...(proven ? {} : { anonymous: true }),
       };
 
-      this.store.record(record);
+      if (usedRequest && this.store.hasUsedRequest(usedRequest.eventId)) {
+        throw new ZapVerificationError("REPLAY_DETECTED", "This zap request has already been used");
+      }
+      this.store.record(record, usedRequest);
       return record;
     });
   }

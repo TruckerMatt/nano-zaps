@@ -103,8 +103,15 @@ export class NostrRelayClient {
     });
   }
 
+  /**
+   * Anyone can publish a correctly signed receipt for any payment, real or not. Only
+   * receipts from `allowedSigners` (verifiers you trust) reach `onEvent`. Check the
+   * payment on-chain with NanoZapVerifier before relying on one.
+   */
   public subscribeReceipts(params: {
     recipientPubkey: string;
+    /** Trusted verifier pubkeys (64-hex). Required; at least one. */
+    allowedSigners: string[];
     since?: number;
     onEvent: (event: NostrEvent) => void;
     onError?: (err: Error) => void;
@@ -113,6 +120,14 @@ export class NostrRelayClient {
     if (!HEX_64_RE.test(params.recipientPubkey)) {
       throw new Error("recipientPubkey must be 64-character hex");
     }
+    if (
+      !Array.isArray(params.allowedSigners) ||
+      params.allowedSigners.length === 0 ||
+      !params.allowedSigners.every((k) => HEX_64_RE.test(k))
+    ) {
+      throw new Error("allowedSigners must list at least one 64-character hex pubkey");
+    }
+    const allowedSigners = new Set(params.allowedSigners.map((k) => k.toLowerCase()));
     const targetPubkey = params.recipientPubkey.toLowerCase();
     const subId = `nz_${randomBytes(8).toString("hex")}`;
     const ws = new WebSocket(this.url, { maxPayload: MAX_RELAY_PAYLOAD_BYTES });
@@ -123,6 +138,7 @@ export class NostrRelayClient {
         const filter: Record<string, unknown> = {
           kinds: [KIND_NANO_ZAP_RECEIPT],
           "#p": [targetPubkey],
+          authors: Array.from(allowedSigners),
         };
         if (params.since !== undefined) filter.since = params.since;
         ws.send(JSON.stringify(["REQ", subId, filter]));
@@ -143,6 +159,7 @@ export class NostrRelayClient {
       try {
         const parsed = parseAndValidateZapReceipt(msg[2]);
         if (parsed.recipientPubkey !== targetPubkey) return;
+        if (!allowedSigners.has(parsed.signerPubkey)) return;
       } catch {
         return;
       }

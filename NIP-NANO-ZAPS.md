@@ -24,7 +24,7 @@ Clients **must** verify the `kind: 0` event's BIP-340 Schnorr signature and vali
 
 ## 2. Nano Zap Request (`kind: 9736`)
 
-Signed by the sender before or alongside broadcasting the Nano send block:
+Signed by the sender for one specific payment (see section 4):
 
 ```json
 {
@@ -69,7 +69,18 @@ Signed by a verifier service (or the creator) **after** confirming the Nano send
 
 ---
 
-## 4. Verification & Replay-Protection Rules
+## 4. Binding a Payment to Its Payer
+
+Nano blocks are public, so a block hash alone does not show who paid. A verifier **must not** attach a name, message, target event or Nostr identity to a payment on the strength of its hash.
+
+1. **Intent.** Before paying, the client asks the verifier for an intent. The verifier returns the exact amount to pay, which is the requested amount plus a random part from 1 to 10^15 - 1 raw, and a secret claim token bound to that amount, the recipient and the issue time. The client must not be able to choose the random part.
+2. **Request.** If a `kind: 9736` request is used, it is signed after the intent is issued. Its `amount` tag **must** equal the intent's exact amount, and its `created_at` must be no more than 5 minutes before the intent. Each request event id is used once. The serialized request **must** fit the receipt's `description` tag (2048 characters), and contains only the seven NIP-01 fields.
+3. **Claim.** The client submits the block hash with the claim token. The payment must match the exact amount and must have been made while the intent was valid.
+4. **No proof.** A payment that matches no intent may be shown anonymously. Text supplied with it **must** be dropped. A payment whose amount is not a multiple of 10^15 raw should be refused without its token, because it belongs to someone else's intent.
+
+---
+
+## 5. Verification & Replay-Protection Rules
 
 Clients and overlay servers **must** enforce:
 1. Valid BIP-340 Schnorr signature and canonical NIP-01 event ID on `kind: 9737` (and embedded `kind: 9736` if present).
@@ -78,12 +89,19 @@ Clients and overlay servers **must** enforce:
    - `confirmed === "true"`
    - `subtype === "send"`
    - Recomputed 176-byte BLAKE2b state block hash equals `tx`
+   - The block's Ed25519 signature is valid for `contents.account`
    - Recipient decoded from `contents.link` equals `nano`
-   - `amount` matches `amount` tag (and `xno` matches `rawToXno(amount)`)
-4. **Global replay prevention:** Each `tx` hash may be claimed **at most once** per recipient/target context.
+   - The amount is the balance of the previous block, itself fetched and hash-verified, minus the balance of this block. The node's own `amount` field is not trusted. If the previous block is a legacy block, refuse
+   - The block is not older than a maximum age (default: 1 hour)
+   - The derived amount matches the `amount` tag (and `xno` matches `rawToXno(amount)`)
+4. **Global replay prevention:** Each `tx` hash may be claimed **at most once**. Claims must survive a restart, or blocks from before the restart must be refused.
 5. **Overlay XSS protection:** Render sender names, amounts, and memos exclusively with `textContent` (never `innerHTML`).
 
 ---
 
-## 5. Compatibility
+6. **Receipt signers:** Anyone can publish a correctly signed `kind: 9737` event. Accept receipts only from verifiers you trust, or check the payment on-chain yourself.
+
+---
+
+## 6. Compatibility
 Uses dedicated kinds `9736` / `9737` so existing Lightning NIP-57 (`9734` / `9735`) clients are completely unaffected.

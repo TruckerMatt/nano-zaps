@@ -19,6 +19,7 @@ const MAX_EVENT_CONTENT_LEN = 4096;
 const MAX_MEMO_LEN = 280;
 const MAX_TAGS = 64;
 const MAX_TAG_ITEMS = 16;
+const MAX_TAG_ITEM_LEN = 2048;
 
 // Strip ASCII C0/DEL, C1 controls, bidi overrides/isolates, zero-width & line/para separators.
 const UNSAFE_DISPLAY_CHARS_RE =
@@ -81,7 +82,7 @@ export function isValidNostrEventShape(value: unknown): value is NostrEvent {
   }
   for (const tag of e.tags) {
     if (!Array.isArray(tag) || tag.length === 0 || tag.length > MAX_TAG_ITEMS) return false;
-    if (!tag.every((item) => typeof item === "string" && item.length <= 2048)) return false;
+    if (!tag.every((item) => typeof item === "string" && item.length <= MAX_TAG_ITEM_LEN)) return false;
   }
   return true;
 }
@@ -291,6 +292,19 @@ export function parseAndValidateZapRequest(event: unknown): ParsedZapRequest {
   };
 }
 
+/**
+ * The request exactly as a receipt embeds it: only the signed NIP-01 fields, and
+ * short enough for the receipt's `description` tag to stay valid.
+ */
+export function serializeZapRequest(event: NostrEvent): string {
+  const { id, pubkey, created_at, kind, tags, content, sig } = event;
+  const json = JSON.stringify({ id, pubkey, created_at, kind, tags, content, sig });
+  if (json.length > MAX_TAG_ITEM_LEN) {
+    throw new Error(`Zap request is too long to embed (${json.length} > ${MAX_TAG_ITEM_LEN} characters)`);
+  }
+  return json;
+}
+
 export function buildZapReceipt(params: {
   signerPrivHex: string;
   recipientPubkey: string;
@@ -349,7 +363,7 @@ export function buildZapReceipt(params: {
     tags.push(["e", params.targetEventId.toLowerCase()]);
   }
   if (params.zapRequest) {
-    tags.push(["description", JSON.stringify(params.zapRequest)]);
+    tags.push(["description", serializeZapRequest(params.zapRequest)]);
   }
   const content = sanitizeDisplayText(params.memo ?? params.zapRequest?.content) ?? "";
   return signNostrEvent(

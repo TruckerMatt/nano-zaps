@@ -6,6 +6,9 @@ export const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 export const HEX_128_RE = /^[0-9a-fA-F]{128}$/;
 export const UINT_RE = /^\d{1,40}$/;
 
+/** Zaps are refused when their block is older than this, unless configured otherwise. */
+export const DEFAULT_MAX_BLOCK_AGE_SEC = 3600;
+
 export const KIND_PROFILE = 0;
 export const KIND_NANO_ZAP_REQUEST = 9736;
 export const KIND_NANO_ZAP_RECEIPT = 9737;
@@ -78,17 +81,26 @@ export interface VerifiedZapRecord {
   verifiedAt: number;
   blockTimestamp?: number;
   receipt?: NostrEvent;
+  /** True when nobody proved to be the payer: no name, message or Nostr identity is kept. */
+  anonymous?: boolean;
 }
 
 export interface SerializedZapState {
   version: 1;
   claimedHashes?: string[];
+  /** Unix time each entry of claimedHashes was claimed (absent in 0.1.0 files). */
+  claimedAt?: number[];
   zaps: VerifiedZapRecord[];
+  usedRequests?: Array<[string, number]>;
+  intentKey?: string;
+  minBlockTimestamp?: number;
 }
 
 export type ZapErrorCode =
   | "INVALID_PARAMS"
   | "INVALID_EVENT"
+  | "CLAIM_REQUIRED"
+  | "INVALID_CLAIM"
   | "REPLAY_DETECTED"
   | "NOT_CONFIRMED"
   | "WRONG_SUBTYPE"
@@ -117,7 +129,7 @@ export interface NanoZapServerOptions {
   nostrRelays?: string[];
   /** Minimum accepted zap amount in XNO (default: "0.0001"). */
   minZapXno?: string;
-  /** Optional maximum accepted block age in seconds. */
+  /** Maximum accepted block age in seconds (default: 3600). */
   maxBlockAgeSec?: number;
   /** Path to atomic 0600 JSON replay-protection state file. */
   stateFile?: string;
@@ -125,6 +137,11 @@ export interface NanoZapServerOptions {
   host?: string;
   /** Bind port (default: 4050; 0 for ephemeral). */
   port?: number;
+  /**
+   * Take the client IP from the last X-Forwarded-For entry. Turn on only behind a
+   * reverse proxy that sets this header, otherwise clients can choose their own IP.
+   */
+  trustProxy?: boolean;
   /** Explicit CORS origin for embeddable creator widgets. */
   corsOrigin?: string;
   /** Custom fetch implementation for testing. */

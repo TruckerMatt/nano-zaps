@@ -4,3 +4,4 @@ coverage/
 *.log
 .env
 *.zaps-state.json
+*.zaps-state.json.journal

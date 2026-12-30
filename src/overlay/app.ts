@@ -77,8 +77,17 @@ function enqueue(payload: ZapAlertPayload): void {
   showNext();
 }
 
-function connectStream(): void {
-  const es = new EventSource("/api/stream");
+const FIRST_RETRY_MS = 1000;
+const MAX_RETRY_MS = 30_000;
+
+function connectStream(retryMs = FIRST_RETRY_MS): void {
+  // The token in this page's address reserves a stream for the overlay.
+  const token = new URLSearchParams(window.location.search).get("token");
+  const es = new EventSource(`/api/stream${token ? `?token=${encodeURIComponent(token)}` : ""}`);
+  let nextRetryMs = retryMs;
+  es.addEventListener("open", () => {
+    nextRetryMs = FIRST_RETRY_MS;
+  });
   es.addEventListener("zap", (ev) => {
     try {
       const parsed = JSON.parse((ev as MessageEvent<string>).data) as ZapAlertPayload;
@@ -89,9 +98,15 @@ function connectStream(): void {
       // Ignore malformed SSE event
     }
   });
-  es.onerror = () => {
-    // EventSource handles reconnect automatically
-  };
+  es.addEventListener("error", () => {
+    // The browser reconnects by itself after a dropped connection, but gives up for
+    // good after an HTTP error such as 429 or a proxy's 502.
+    if (es.readyState !== EventSource.CLOSED) return;
+    window.setTimeout(
+      () => connectStream(Math.min(MAX_RETRY_MS, nextRetryMs * 2)),
+      nextRetryMs
+    );
+  });
 }
 
 connectStream();

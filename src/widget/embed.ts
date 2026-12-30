@@ -1,8 +1,10 @@
 // Zero-dependency embeddable "Zap with Nano" button widget.
 // STRICT XSS HYGIENE: uses DOM APIs + textContent exclusively (zero innerHTML).
 
+import { claimZap, requestIntent, webNanoPayUrl, type ZapIntentReply } from "./zap-flow";
+
 interface WindowNanoProvider {
-  send(params: { to: string; amount: string }): Promise<{ hash?: string }>;
+  send(params: { to: string; amountRaw: string }): Promise<{ hash?: string }>;
 }
 
 interface NanoZapWindow extends Window {
@@ -46,20 +48,6 @@ function ensureStyles(): void {
     .nz-status { font-size: 12px; color: #7dd3fc; min-height: 16px; margin-top: 6px; word-break: break-word; }
   `;
   document.head.append(style);
-}
-
-async function submitZap(
-  endpoint: string,
-  payload: { txHash: string; senderName?: string; memo?: string }
-): Promise<{ ok: boolean; error?: string }> {
-  const res = await fetch(`${endpoint}/api/zaps/submit`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json().catch(() => ({}))) as { error?: string };
-  if (!res.ok) return { ok: false, error: data.error ?? `HTTP ${res.status}` };
-  return { ok: true };
 }
 
 function openZapModal(btn: HTMLElement): void {
@@ -106,7 +94,7 @@ function openZapModal(btn: HTMLElement): void {
   qr.className = "nz-qr";
   qr.alt = "Nano Zap QR Code";
   qr.referrerPolicy = "no-referrer";
-  qr.src = `${endpoint}/api/qr?amount=${encodeURIComponent(amountXno)}`;
+  qr.hidden = true;
 
   const nameInput = document.createElement("input");
   nameInput.className = "nz-input";
@@ -120,7 +108,7 @@ function openZapModal(btn: HTMLElement): void {
 
   const hashInput = document.createElement("input");
   hashInput.className = "nz-input";
-  hashInput.placeholder = "Paste 64-char confirmed Nano tx hash";
+  hashInput.placeholder = "Paste the 64-character block hash of your payment";
   hashInput.maxLength = 64;
 
   const status = document.createElement("div");
@@ -129,41 +117,82 @@ function openZapModal(btn: HTMLElement): void {
   const row1 = document.createElement("div");
   row1.className = "nz-row";
 
-  const win = window as NanoZapWindow;
-  if (win.nano && typeof win.nano.send === "function" && address) {
-    const extBtn = document.createElement("button");
-    extBtn.className = "nz-btn nz-btn-primary";
-    extBtn.type = "button";
-    extBtn.textContent = "1-Click WebNano Zap";
-    extBtn.addEventListener("click", async () => {
-      status.textContent = "Requesting WebNano payment...";
-      try {
-        const res = await win.nano!.send({ to: address, amount: amountXno });
-        if (res && typeof res.hash === "string" && HEX_64_RE.test(res.hash)) {
-          hashInput.value = res.hash;
-          status.textContent = "Verifying confirmed send...";
-          const submitted = await submitZap(endpoint, {
-            txHash: res.hash,
-            senderName: nameInput.value.trim() || undefined,
-            memo: memoInput.value.trim() || undefined,
-          });
-          status.textContent = submitted.ok ? "Zap confirmed! Thank you!" : `Error: ${submitted.error}`;
-        }
-      } catch (err) {
-        status.textContent = err instanceof Error ? err.message : "Payment canceled";
-      }
-    });
-    row1.append(extBtn);
-  }
+  let intent: ZapIntentReply | null = null;
+  let claiming = false;
 
-  if (address) {
+  const claim = async (hash: string) => {
+    if (!intent || claiming) return;
+    claiming = true;
+    status.textContent = "Verifying on-chain...";
+    const result = await claimZap(
+      endpoint,
+      {
+        txHash: hash,
+        claimToken: intent.claimToken,
+        senderName: nameInput.value.trim() || undefined,
+        memo: memoInput.value.trim() || undefined,
+      },
+      () => {
+        status.textContent = "Waiting for the payment to be confirmed...";
+      }
+    );
+    claiming = false;
+    status.textContent = result.ok ? "Zap confirmed! Thank you!" : `Error: ${result.error}`;
+  };
+
+  const showPayment = (ready: ZapIntentReply) => {
+    intent = ready;
+    // The QR, the text and the links all use the address and exact amount of the intent.
+    sub.textContent = `Send exactly ${ready.amountXno} XNO to ${ready.recipientAddress}`;
+    qr.src = `${endpoint}/api/qr?amountRaw=${encodeURIComponent(ready.amountRaw)}`;
+    qr.hidden = false;
+
+    const win = window as NanoZapWindow;
+    if (win.nano && typeof win.nano.send === "function") {
+      const extBtn = document.createElement("button");
+      extBtn.className = "nz-btn nz-btn-primary";
+      extBtn.type = "button";
+      extBtn.textContent = "1-Click WebNano Zap";
+      extBtn.addEventListener("click", async () => {
+        extBtn.disabled = true;
+        status.textContent = "Requesting WebNano payment...";
+        try {
+          const res = await win.nano!.send({ to: ready.recipientAddress, amountRaw: ready.amountRaw });
+          if (res && typeof res.hash === "string" && HEX_64_RE.test(res.hash)) {
+            // Paid: from here on only the claim may be repeated, never the payment.
+            hashInput.value = res.hash;
+            await claim(res.hash);
+            return;
+          }
+          status.textContent = "The wallet did not return a block hash. Check it before paying again.";
+        } catch (err) {
+          status.textContent = err instanceof Error ? err.message : "Payment canceled";
+        }
+        extBtn.disabled = false;
+      });
+      row1.append(extBtn);
+    }
+
     const walletLink = document.createElement("a");
     walletLink.className = "nz-btn nz-btn-secondary";
-    walletLink.href = `${webnanoUrl}/?to=${encodeURIComponent(address)}&amount=${encodeURIComponent(amountXno)}`;
+    walletLink.href = webNanoPayUrl(webnanoUrl, ready);
     walletLink.target = "_blank";
     walletLink.rel = "noopener noreferrer";
     walletLink.textContent = "WebNano Web";
     row1.append(walletLink);
+  };
+
+  if (address) {
+    status.textContent = "Preparing payment...";
+    requestIntent(endpoint, amountXno, address).then(
+      (ready) => {
+        status.textContent = "";
+        showPayment(ready);
+      },
+      (err: unknown) => {
+        status.textContent = `Error: ${err instanceof Error ? err.message : "Zap server unavailable"}`;
+      }
+    );
   }
 
   const row2 = document.createElement("div");
@@ -179,17 +208,11 @@ function openZapModal(btn: HTMLElement): void {
       status.textContent = "Enter a valid 64-character hex block hash.";
       return;
     }
-    status.textContent = "Verifying on-chain...";
-    try {
-      const submitted = await submitZap(endpoint, {
-        txHash: hash,
-        senderName: nameInput.value.trim() || undefined,
-        memo: memoInput.value.trim() || undefined,
-      });
-      status.textContent = submitted.ok ? "Zap verified & alert sent!" : `Error: ${submitted.error}`;
-    } catch {
-      status.textContent = "Network error submitting zap";
+    if (!intent) {
+      status.textContent = "The payment is not ready yet.";
+      return;
     }
+    await claim(hash);
   });
 
   const closeBtn = document.createElement("button");

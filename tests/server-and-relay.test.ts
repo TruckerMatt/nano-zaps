@@ -1,8 +1,6 @@
 import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
-import { computeStateBlockHash } from "../src/blake2b";
-import { block, wallet } from "../src/nano-web";
 import {
   buildZapReceipt,
   generateNostrKeyPair,
@@ -11,9 +9,8 @@ import {
 import { NostrRelayClient } from "../src/relay-client";
 import { createNanoZapServer, type NanoZapServerInstance } from "../src/server";
 import { xnoToRaw, type NostrEvent } from "../src/types";
+import { CREATOR_ADDR, TestLedger } from "./helpers";
 
-const SENDER_SEED = "0000000000000000000000000000000000000000000000000000000000000066";
-const CREATOR_ADDR = "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d";
 const ADMIN_KEY = "adm_test_nano_zaps_secret_123456";
 
 let zapServer: NanoZapServerInstance | null = null;
@@ -45,20 +42,8 @@ describe("Nano Zaps HTTP/SSE Server, OBS Overlay, Widget & Nostr Relay Client", 
       });
     });
 
-    const acct = wallet.legacyAccounts(SENDER_SEED, 0, 0)[0];
-    const signedSend = block.send(
-      {
-        walletBalanceRaw: xnoToRaw("1.0").toString(),
-        fromAddress: acct.address,
-        toAddress: CREATOR_ADDR,
-        representativeAddress: acct.address,
-        frontier: "2".repeat(64),
-        amountRaw: xnoToRaw("0.05").toString(),
-        work: "0123456789abcdef",
-      },
-      acct.privateKey
-    );
-    const txHash = computeStateBlockHash(signedSend)!;
+    const ledger = new TestLedger("66");
+    let txHash = "3".repeat(64);
 
     try {
       zapServer = await createNanoZapServer({
@@ -70,13 +55,7 @@ describe("Nano Zaps HTTP/SSE Server, OBS Overlay, Widget & Nostr Relay Client", 
         adminApiKey: ADMIN_KEY,
         nostrRelays: [`ws://127.0.0.1:${relayPort}`],
         minZapXno: "0.001",
-        fetchImpl: async () =>
-          Response.json({
-            confirmed: "true",
-            subtype: "send",
-            amount: xnoToRaw("0.05").toString(),
-            contents: signedSend,
-          }),
+        fetchImpl: ledger.fetch,
         port: 0,
       });
 
@@ -158,11 +137,22 @@ describe("Nano Zaps HTTP/SSE Server, OBS Overlay, Widget & Nostr Relay Client", 
 
       await new Promise((r) => setTimeout(r, 40));
 
+      // The payer asks for an intent, pays its exact amount, and claims with its token
+      const intentRes = await fetch(`${zapServer.url}/api/zaps/intent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amountXno: "0.05" }),
+      });
+      expect(intentRes.status).toBe(200);
+      const intent = (await intentRes.json()) as { claimToken: string; amountRaw: string; amountXno: string };
+      txHash = ledger.send(CREATOR_ADDR, BigInt(intent.amountRaw)).hash;
+
       const submitRes = await fetch(`${zapServer.url}/api/zaps/submit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           txHash,
+          claimToken: intent.claimToken,
           senderName: "<script>alert(1)</script>",
           memo: "Hi stream!",
         }),
@@ -171,7 +161,7 @@ describe("Nano Zaps HTTP/SSE Server, OBS Overlay, Widget & Nostr Relay Client", 
       const submitJson = (await submitRes.json()) as { ok: boolean; zap: { receipt?: NostrEvent } };
       expect(submitJson.ok).toBe(true);
       const parsedReceipt = parseAndValidateZapReceipt(submitJson.zap.receipt!);
-      expect(parsedReceipt.amountXno).toBe("0.05");
+      expect(parsedReceipt.amountXno).toBe(intent.amountXno);
       // Unauthenticated memo is NOT embedded inside the server's cryptographically signed receipt
       expect(parsedReceipt.memo).toBeUndefined();
 

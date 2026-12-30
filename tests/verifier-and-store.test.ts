@@ -2,8 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { computeStateBlockHash, nanoAddressToPublicKey, bytesToHex } from "../src/blake2b";
-import { block, wallet } from "../src/nano-web";
+import { nanoAddressToPublicKey, bytesToHex } from "../src/blake2b";
 import {
   buildZapReceipt,
   buildZapRequest,
@@ -13,10 +12,8 @@ import {
 import { ZapReplayStore } from "../src/store";
 import { xnoToRaw } from "../src/types";
 import { NanoZapVerifier } from "../src/verifier";
+import { CREATOR_ADDR, OTHER_ADDR, TestLedger } from "./helpers";
 
-const SENDER_SEED = "0000000000000000000000000000000000000000000000000000000000000055";
-const CREATOR_ADDR = "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d";
-const OTHER_ADDR = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -25,24 +22,6 @@ afterEach(() => {
   }
 });
 
-function makeSignedSend(to: string, amountXno: string) {
-  const acct = wallet.legacyAccounts(SENDER_SEED, 0, 0)[0];
-  const signed = block.send(
-    {
-      walletBalanceRaw: xnoToRaw("1.0").toString(),
-      fromAddress: acct.address,
-      toAddress: to,
-      representativeAddress: acct.address,
-      frontier: "1".repeat(64),
-      amountRaw: xnoToRaw(amountXno).toString(),
-      work: "0123456789abcdef",
-    },
-    acct.privateKey
-  );
-  const hash = computeStateBlockHash(signed)!;
-  return { hash, signed, amountRaw: xnoToRaw(amountXno) };
-}
-
 describe("NanoZapVerifier & ZapReplayStore", () => {
   it("verifies real state block hash, rejects spoofing/wrong subtype/unconfirmed/wrong recipient, and blocks concurrent replays", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nano-zaps-store-"));
@@ -50,8 +29,9 @@ describe("NanoZapVerifier & ZapReplayStore", () => {
     const stateFile = join(dir, "zaps.zaps-state.json");
 
     const nowSec = 1_750_000_000;
-    const valid = makeSignedSend(CREATOR_ADDR, "0.025");
-    const wrongRecipient = makeSignedSend(OTHER_ADDR, "0.025");
+    const ledger = new TestLedger();
+    const valid = ledger.send(CREATOR_ADDR, xnoToRaw("0.025"), nowSec - 10);
+    const wrongRecipient = ledger.send(OTHER_ADDR, xnoToRaw("0.025"), nowSec - 10);
 
     let rpcMode: "ok" | "unconfirmed" | "receive" | "spoofed" = "ok";
     const mockFetch: typeof fetch = async (_url, init) => {
@@ -71,13 +51,7 @@ describe("NanoZapVerifier & ZapReplayStore", () => {
           contents: { ...target.signed, link: bytesToHex(nanoAddressToPublicKey(OTHER_ADDR)!) },
         });
       }
-      return Response.json({
-        confirmed: "true",
-        subtype: "send",
-        amount: target.amountRaw.toString(),
-        local_timestamp: (nowSec - 10).toString(),
-        contents: target.signed,
-      });
+      return ledger.fetch(_url, init);
     };
 
     const store = new ZapReplayStore({ stateFile });
@@ -180,13 +154,10 @@ describe("NanoZapVerifier & ZapReplayStore", () => {
     const noTsVerifier = new NanoZapVerifier({
       rpcUrl: "https://mock-rpc.local",
       store: new ZapReplayStore(),
-      fetchImpl: async () =>
+      fetchImpl: async (url, init) =>
         Response.json({
-          confirmed: "true",
-          subtype: "send",
-          amount: valid.amountRaw.toString(),
+          ...((await (await ledger.fetch(url, init)).json()) as object),
           local_timestamp: "0",
-          contents: valid.signed,
         }),
       nowSeconds: () => nowSec,
     });
@@ -197,6 +168,15 @@ describe("NanoZapVerifier & ZapReplayStore", () => {
         maxBlockAgeSec: 60,
       })
     ).rejects.toMatchObject({ code: "BLOCK_TOO_OLD" });
+
+    // A zap request counts only together with an intent for the same payment
+    const intent = {
+      id: "1".repeat(32),
+      recipientAddress: CREATOR_ADDR,
+      amountRaw: valid.amountRaw.toString(),
+      issuedAt: nowSec - 20,
+      expiresAt: nowSec + 3600,
+    };
 
     // Duplicate conflicting tag on zapRequest rejected by verifyAndClaimZap
     const dupReq = signNostrEvent(
@@ -213,6 +193,7 @@ describe("NanoZapVerifier & ZapReplayStore", () => {
       noTsVerifier.verifyAndClaimZap({
         txHash: valid.hash,
         expectedRecipient: CREATOR_ADDR,
+        intent,
         zapRequest: dupReq,
       })
     ).rejects.toMatchObject({ code: "INVALID_EVENT" });
@@ -267,6 +248,7 @@ describe("NanoZapVerifier & ZapReplayStore", () => {
     const claimed = await okVerifier.verifyAndClaimZap({
       txHash: valid.hash,
       expectedRecipient: CREATOR_ADDR,
+      intent,
       zapRequest: blankReq,
       memo: "Phishing text",
       targetEventId: "c".repeat(64),

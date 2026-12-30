@@ -5,6 +5,7 @@ import { isValidNanoAddress, normalizeNanoAddress, xnoToRaw } from "./types";
 import { NanoZapVerifier } from "./verifier";
 
 const VERSION = "0.1.0";
+const DEFAULT_STATE_FILE = "./nano-zaps.zaps-state.json";
 const DEFAULT_RPC_URL =
   "https://rainstorm.city/api,https://app.natrium.io/api,https://rpc.nano.to";
 
@@ -29,11 +30,13 @@ OPTIONS:
   --rpc-url <urls>              Comma-separated Nano RPC URL(s)
   --relays <csv>                Optional comma-separated Nostr relay ws:// or wss:// URLs
   --min-xno <decimal>           Minimum zap amount in XNO (default: 0.0001)
-  --max-age <seconds>           Max accepted block age in seconds
-  --state-file <path>           Atomic 0600 replay-protection JSON state file
+  --max-age <seconds>           Max accepted block age (serve default: 3600; verify: no limit)
+  --state-file <path>           Replay-protection state file (default: ${DEFAULT_STATE_FILE};
+                                'none' keeps claims in memory only)
+  --trust-proxy                 Take client IPs from X-Forwarded-For (only behind a reverse proxy)
   --host <addr>                 Bind host (default: 127.0.0.1)
   --port <n>                    Bind port (default: 4050)
-  --cors <origin>               Explicit CORS origin for external blog embeds
+  --cors <origin>               The one site origin that may embed the widget ('*' for any)
   --tx <64-hex>                 Block hash for 'verify'
   -v, --version                 Show version
   -h, --help                    Show this help
@@ -85,7 +88,8 @@ async function main() {
   let nostrRelays: string[] | undefined;
   let minZapXno = "0.0001";
   let maxBlockAgeSec: number | undefined;
-  let stateFile: string | undefined;
+  let stateFile: string | undefined = DEFAULT_STATE_FILE;
+  let trustProxy = false;
   let host = "127.0.0.1";
   let port = 4050;
   let corsOrigin: string | undefined;
@@ -96,6 +100,10 @@ async function main() {
     if (arg === "-h" || arg === "--help") {
       printHelp();
       return;
+    }
+    if (arg === "--trust-proxy") {
+      trustProxy = true;
+      continue;
     }
     const { key, val, nextIdx } = parseFlag(argv, i);
     i = nextIdx;
@@ -130,7 +138,7 @@ async function main() {
         break;
       }
       case "--state-file":
-        stateFile = val;
+        stateFile = val === "none" ? undefined : val;
         break;
       case "--host":
         host = val;
@@ -248,6 +256,7 @@ async function main() {
       minZapXno,
       maxBlockAgeSec,
       stateFile,
+      trustProxy,
       host,
       port,
       corsOrigin,

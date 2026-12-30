@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderSVG } from "uqr";
 import { buildZapReceipt, getPublicKeyHex, sanitizeDisplayText } from "./nostr";
+import { ZapIntentIssuer, type ZapIntent } from "./intent";
 import { NostrRelayClient } from "./relay-client";
 import { ZapReplayStore } from "./store";
 import {
@@ -13,6 +14,7 @@ import {
   isValidNanoAddress,
   normalizeNanoAddress,
   rawToXno,
+  UINT_RE,
   xnoToRaw,
   type NanoZapServerOptions,
   type NostrEvent,
@@ -23,9 +25,12 @@ import { NanoZapVerifier, ZapVerificationError } from "./verifier";
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_SSE_CLIENTS = 64;
 const MAX_SSE_PER_IP = 16;
+/** Streams opened with the overlay token have their own slots, outside the public limits. */
+const MAX_OVERLAY_STREAMS = 8;
 const MAX_SSE_BUFFERED_BYTES = 64 * 1024;
 const MAX_CONCURRENT_SUBMITS = 16;
 const SUBMIT_RATE_MAX = 15;
+const INTENT_RATE_MAX = 30;
 const SUBMIT_RATE_WINDOW_MS = 10_000;
 const OVERLAY_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'";
@@ -34,6 +39,7 @@ export interface NanoZapServerInstance {
   readonly host: string;
   readonly port: number;
   readonly url: string;
+  /** Overlay page address, including the token that reserves its stream. */
   readonly overlayUrl: string;
   readonly store: ZapReplayStore;
   readonly verifier: NanoZapVerifier;
@@ -52,6 +58,16 @@ function bearerMatches(authHeader: string | undefined, expectedHash: Buffer): bo
   const candidate = m[1].trim();
   if (!candidate) return false;
   return timingSafeEqual(sha256(candidate), expectedHash);
+}
+
+/** Client address for rate limits; behind a trusted proxy, the address that proxy saw. */
+function clientIp(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const header = req.headers["x-forwarded-for"];
+    const last = (Array.isArray(header) ? header.join(",") : header)?.split(",").pop()?.trim();
+    if (last) return last.slice(0, 64);
+  }
+  return req.socket.remoteAddress ?? "unknown";
 }
 
 function formatHostForUrl(host: string): string {
@@ -208,7 +224,34 @@ export async function createNanoZapServer(
   const urlHost = formatHostForUrl(host);
   const creatorName = sanitizeDisplayText(options.creatorName, 64) ?? "Creator";
 
-  const store = new ZapReplayStore({ stateFile: options.stateFile });
+  const nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+  const trustProxy = options.trustProxy === true;
+  // Receipts name the creator's Nostr key, so both keys are needed to sign one.
+  const receiptsEnabled = Boolean(verifierPrivKey && recipientPubkey);
+  if (verifierPrivKey && !recipientPubkey) {
+    console.warn(
+      "[nano-zaps] A verifier key is set but no recipient pubkey (--pubkey): receipts are disabled."
+    );
+  }
+  let minBlockTimestamp: number | undefined;
+  if (!options.stateFile) {
+    // Nothing remembers claims from before this start, so refuse payments from before it.
+    minBlockTimestamp = nowSeconds();
+    console.warn(
+      "[nano-zaps] No state file: zap history and claim tokens are lost on restart, and payments made before this start are refused."
+    );
+  }
+
+  const store = new ZapReplayStore({ stateFile: options.stateFile, nowSeconds });
+  const intents = new ZapIntentIssuer({
+    keyHex: store.intentKeyHex,
+    recipientAddress,
+    nowSeconds,
+  });
+  const overlayToken = createHmac("sha256", store.intentKeyHex)
+    .update("nano-zaps:overlay:v1")
+    .digest("base64url")
+    .slice(0, 32);
   const verifier = new NanoZapVerifier({
     rpcUrl: options.rpcUrl,
     store,
@@ -220,17 +263,21 @@ export async function createNanoZapServer(
   const assetCache = new Map<string, Buffer | null>();
   const sseClients = new Map<ServerResponse, string>();
   const sseByIp = new Map<string, number>();
+  const overlayStreams = new Set<ServerResponse>();
   const submitRateByIp = new Map<string, { start: number; count: number }>();
+  const intentRateByIp = new Map<string, { start: number; count: number }>();
   let inFlightSubmits = 0;
   let actualPort = port;
 
   const dropSse = (client: ServerResponse) => {
     const ip = sseClients.get(client);
-    if (!ip) return;
+    if (ip === undefined) return;
     sseClients.delete(client);
-    const next = (sseByIp.get(ip) ?? 1) - 1;
-    if (next <= 0) sseByIp.delete(ip);
-    else sseByIp.set(ip, next);
+    if (!overlayStreams.delete(client)) {
+      const next = (sseByIp.get(ip) ?? 1) - 1;
+      if (next <= 0) sseByIp.delete(ip);
+      else sseByIp.set(ip, next);
+    }
     try {
       client.end();
     } catch {
@@ -276,7 +323,11 @@ export async function createNanoZapServer(
     }
   };
 
-  const checkSubmitRate = (ip: string): boolean => {
+  const checkRate = (
+    submitRateByIp: Map<string, { start: number; count: number }>,
+    ip: string,
+    max: number
+  ): boolean => {
     const now = Date.now();
     if (submitRateByIp.size > 1024) {
       for (const [k, v] of submitRateByIp.entries()) {
@@ -290,7 +341,7 @@ export async function createNanoZapServer(
       return true;
     }
     rec.count++;
-    return rec.count <= SUBMIT_RATE_MAX;
+    return rec.count <= max;
   };
 
   const handleHttp = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -345,7 +396,7 @@ export async function createNanoZapServer(
         ok: true,
         service: "nano-zaps",
         recipientAddress,
-        receiptsEnabled: Boolean(verifierPrivKey),
+        receiptsEnabled,
         relaysConfigured: relayClients.length,
         sseClients: sseClients.size,
       });
@@ -419,10 +470,12 @@ export async function createNanoZapServer(
 
     if (method === "GET" && url.pathname === "/api/qr") {
       const amtParam = url.searchParams.get("amount");
+      const rawParam = url.searchParams.get("amountRaw");
       let nanoUri = `nano:${encodeURIComponent(recipientAddress)}`;
-      if (amtParam !== null) {
+      if (amtParam !== null || rawParam !== null) {
         try {
-          const rawAmt = xnoToRaw(amtParam);
+          if (rawParam !== null && !UINT_RE.test(rawParam)) throw new Error("not an integer");
+          const rawAmt = rawParam !== null ? BigInt(rawParam) : xnoToRaw(amtParam!);
           if (rawAmt <= 0n) {
             sendJson(res, 400, { error: "amount must be greater than zero" });
             return;
@@ -450,9 +503,15 @@ export async function createNanoZapServer(
     }
 
     if (method === "GET" && url.pathname === "/api/stream") {
-      const ip = req.socket.remoteAddress ?? "unknown";
+      const ip = clientIp(req, trustProxy);
+      const token = url.searchParams.get("token");
+      const isOverlay = token !== null && timingSafeEqual(sha256(token), sha256(overlayToken));
       const ipCount = sseByIp.get(ip) ?? 0;
-      if (sseClients.size >= MAX_SSE_CLIENTS || ipCount >= MAX_SSE_PER_IP) {
+      if (isOverlay) {
+        // A reconnecting overlay must never be shut out by its own stale streams.
+        const [oldest] = overlayStreams;
+        if (overlayStreams.size >= MAX_OVERLAY_STREAMS && oldest) dropSse(oldest);
+      } else if (sseClients.size - overlayStreams.size >= MAX_SSE_CLIENTS || ipCount >= MAX_SSE_PER_IP) {
         sendJson(res, 429, { error: "Too many active overlay streams" });
         return;
       }
@@ -463,10 +522,50 @@ export async function createNanoZapServer(
       });
       res.write(": connected\n\n");
       sseClients.set(res, ip);
-      sseByIp.set(ip, ipCount + 1);
+      if (isOverlay) overlayStreams.add(res);
+      else sseByIp.set(ip, ipCount + 1);
       req.on("close", () => dropSse(res));
       res.on("close", () => dropSse(res));
       res.on("error", () => dropSse(res));
+      return;
+    }
+
+    if (method === "POST" && url.pathname === "/api/zaps/intent") {
+      if (!isJsonContentType(req.headers["content-type"])) {
+        sendJson(res, 415, { error: "Content-Type must be application/json" });
+        return;
+      }
+      if (!checkRate(intentRateByIp, clientIp(req, trustProxy), INTENT_RATE_MAX)) {
+        sendJson(res, 429, { error: "Too many zap intents; retry shortly" });
+        return;
+      }
+      const parsed = await readJsonBody(req, 1024);
+      if (!parsed.ok) {
+        if (parsed.status === 413) res.setHeader("Connection", "close");
+        sendJson(res, parsed.status, { error: parsed.error });
+        return;
+      }
+      const amountXno = (parsed.data as { amountXno?: unknown } | null)?.amountXno;
+      try {
+        if (typeof amountXno !== "string") throw new Error("amountXno must be a decimal string");
+        const baseRaw = xnoToRaw(amountXno);
+        if (baseRaw < minZapRaw) throw new Error(`Minimum zap is ${rawToXno(minZapRaw)} XNO`);
+        const { intent, claimToken } = intents.issue(baseRaw);
+        sendJson(res, 200, {
+          intentId: intent.id,
+          claimToken,
+          recipientAddress,
+          amountRaw: intent.amountRaw,
+          amountXno: rawToXno(intent.amountRaw),
+          nanoUri: `nano:${recipientAddress}?amount=${intent.amountRaw}`,
+          expiresAt: intent.expiresAt,
+        });
+      } catch (err) {
+        sendJson(res, 400, {
+          error: err instanceof Error ? err.message : "Invalid amount",
+          code: "INVALID_PARAMS",
+        });
+      }
       return;
     }
 
@@ -475,8 +574,8 @@ export async function createNanoZapServer(
         sendJson(res, 415, { error: "Content-Type must be application/json" });
         return;
       }
-      const ip = req.socket.remoteAddress ?? "unknown";
-      if (!checkSubmitRate(ip) || inFlightSubmits >= MAX_CONCURRENT_SUBMITS) {
+      const ip = clientIp(req, trustProxy);
+      if (!checkRate(submitRateByIp, ip, SUBMIT_RATE_MAX) || inFlightSubmits >= MAX_CONCURRENT_SUBMITS) {
         sendJson(res, 429, { error: "Too many zap verification requests; retry shortly" });
         return;
       }
@@ -490,6 +589,7 @@ export async function createNanoZapServer(
         parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data)
           ? (parsed.data as {
               txHash?: unknown;
+              claimToken?: unknown;
               senderName?: unknown;
               memo?: unknown;
               targetEventId?: unknown;
@@ -501,6 +601,14 @@ export async function createNanoZapServer(
         sendJson(res, 400, { error: "txHash (64-hex string) is required" });
         return;
       }
+      let intent: ZapIntent | undefined;
+      if (body.claimToken !== undefined) {
+        intent = intents.verify(body.claimToken) ?? undefined;
+        if (!intent) {
+          sendJson(res, 400, { error: "Invalid claimToken", code: "INVALID_CLAIM" });
+          return;
+        }
+      }
 
       inFlightSubmits++;
       try {
@@ -511,13 +619,15 @@ export async function createNanoZapServer(
           allowedReceiptSigners,
           minAmountRaw: minZapRaw,
           maxBlockAgeSec: options.maxBlockAgeSec,
+          minBlockTimestamp,
+          intent,
           senderName: typeof body.senderName === "string" ? body.senderName : undefined,
           memo: typeof body.memo === "string" ? body.memo : undefined,
           targetEventId: typeof body.targetEventId === "string" ? body.targetEventId : undefined,
           zapRequest: body.zapRequest,
           receipt: body.receipt,
           onBuildReceipt:
-            verifierPrivKey && recipientPubkey
+            receiptsEnabled
               ? (v): NostrEvent =>
                   buildZapReceipt({
                     signerPrivHex: verifierPrivKey!,
@@ -654,7 +764,7 @@ export async function createNanoZapServer(
     host,
     port: actualPort,
     url: baseUrl,
-    overlayUrl: `${baseUrl}/overlay`,
+    overlayUrl: `${baseUrl}/overlay?token=${overlayToken}`,
     store,
     verifier,
     broadcastAlert,
