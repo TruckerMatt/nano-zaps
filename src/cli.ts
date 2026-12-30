@@ -4,7 +4,7 @@ import { ZapReplayStore } from "./store";
 import { isValidNanoAddress, normalizeNanoAddress, xnoToRaw } from "./types";
 import { NanoZapVerifier } from "./verifier";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 const DEFAULT_STATE_FILE = "./nano-zaps.zaps-state.json";
 const DEFAULT_RPC_URL =
   "https://rainstorm.city/api,https://app.natrium.io/api,https://rpc.nano.to";

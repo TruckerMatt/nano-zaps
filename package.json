@@ -1,6 +1,6 @@
 {
   "name": "nano-zaps",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Nostr x Nano Bridge (Nano Zaps): open NIP spec, BIP-340 Schnorr receipt verifier, replay-proof store, OBS livestream alert overlay, and WebNano creator widget",
   "license": "MIT",
   "repository": {
