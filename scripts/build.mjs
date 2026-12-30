@@ -1,5 +1,6 @@
-import { copyFileSync, mkdirSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { build } from "esbuild";
+import { buildBrowserAssets } from "./browser-assets.mjs";
 
 rmSync("dist", { recursive: true, force: true });
 
@@ -26,25 +27,6 @@ await build({
   },
 });
 
-mkdirSync("dist/overlay", { recursive: true });
-await build({
-  entryPoints: ["src/overlay/app.ts"],
-  outfile: "dist/overlay/app.js",
-  bundle: true,
-  format: "iife",
-  platform: "browser",
-  target: "es2022",
-});
-copyFileSync("src/overlay/index.html", "dist/overlay/index.html");
-copyFileSync("src/overlay/styles.css", "dist/overlay/styles.css");
-
-await build({
-  entryPoints: ["src/widget/embed.ts"],
-  outfile: "dist/widget/embed.js",
-  bundle: true,
-  format: "iife",
-  platform: "browser",
-  target: "es2022",
-});
+await buildBrowserAssets();
 
 console.log("Built nano-zaps successfully.");
