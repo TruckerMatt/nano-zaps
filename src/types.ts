@@ -1,10 +1,12 @@
 import { tools } from "./nano-web";
 
-export const RAW_PER_XNO = 10n ** 30n;
-const XNO_DECIMAL_RE = /^\d{1,12}(?:\.\d{1,30})?$/;
+export { displayXno, rawToXno, RAW_PER_XNO, xnoToRaw } from "./units";
+
 export const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 export const HEX_128_RE = /^[0-9a-fA-F]{128}$/;
 export const UINT_RE = /^\d{1,40}$/;
+/** A positive integer in its only spelling, without leading zeros. */
+export const POSITIVE_INT_RE = /^[1-9]\d{0,39}$/;
 
 /** Zaps are refused when their block is older than this, unless configured otherwise. */
 export const DEFAULT_MAX_BLOCK_AGE_SEC = 3600;
@@ -12,23 +14,6 @@ export const DEFAULT_MAX_BLOCK_AGE_SEC = 3600;
 export const KIND_PROFILE = 0;
 export const KIND_NANO_ZAP_REQUEST = 9736;
 export const KIND_NANO_ZAP_RECEIPT = 9737;
-
-export function xnoToRaw(xno: string): bigint {
-  const trimmed = xno.trim();
-  if (!XNO_DECIMAL_RE.test(trimmed)) {
-    throw new Error(`Invalid XNO decimal amount: "${xno}"`);
-  }
-  const [whole, frac = ""] = trimmed.split(".");
-  return BigInt(whole) * RAW_PER_XNO + BigInt(frac.padEnd(30, "0"));
-}
-
-export function rawToXno(raw: bigint | string): string {
-  const val = typeof raw === "bigint" ? raw : BigInt(raw);
-  if (val < 0n) return `-${rawToXno(-val)}`;
-  const whole = val / RAW_PER_XNO;
-  const frac = (val % RAW_PER_XNO).toString().padStart(30, "0").replace(/0+$/, "");
-  return frac.length > 0 ? `${whole}.${frac}` : whole.toString();
-}
 
 export function isValidNanoAddress(address: string): boolean {
   return typeof address === "string" && tools.validateAddress(address);
@@ -81,6 +66,8 @@ export interface VerifiedZapRecord {
   verifiedAt: number;
   blockTimestamp?: number;
   receipt?: NostrEvent;
+  /** Intent that claimed this zap, so that its holder can repeat a claim whose reply was lost. Not a secret. */
+  intentId?: string;
   /** True when nobody proved to be the payer: no name, message or Nostr identity is kept. */
   anonymous?: boolean;
 }

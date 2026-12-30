@@ -148,6 +148,34 @@ export interface NanoZapVerifierOptions {
   rpcTimeoutMs?: number;
 }
 
+export interface ClaimZapParams {
+  txHash: string;
+  expectedRecipient: string;
+  expectedRecipientPubkey?: string;
+  allowedReceiptSigners?: string[];
+  minAmountRaw?: bigint;
+  /** Defaults to 3600. */
+  maxBlockAgeSec?: number;
+  /** Refuse blocks first seen before this unix time. */
+  minBlockTimestamp?: number;
+  /** Verified intent; its unique amount ties the payment to the caller. */
+  intent?: ZapIntent;
+  senderName?: string;
+  memo?: string;
+  targetEventId?: string;
+  zapRequest?: unknown;
+  receipt?: unknown;
+  onBuildReceipt?: (verified: {
+    txHash: string;
+    recipientAddress: string;
+    amountRaw: string;
+    senderPubkey?: string;
+    targetEventId?: string;
+    memo?: string;
+    zapRequest?: NostrEvent;
+  }) => NostrEvent;
+}
+
 export class NanoZapVerifier {
   private readonly rpcUrls: string[];
   public readonly store: ZapReplayStore;
@@ -360,34 +388,11 @@ export class NanoZapVerifier {
    * token the caller has already checked (see ZapIntentIssuer), or a receipt from an
    * allowed signer. Without proof the zap is recorded as anonymous, and the payer can
    * still claim it later.
+   *
+   * `repeated` is true when the same intent had already claimed this block. The stored zap is
+   * returned then, so a client whose reply was lost can ask again; do not alert a second time.
    */
-  public verifyAndClaimZap(params: {
-    txHash: string;
-    expectedRecipient: string;
-    expectedRecipientPubkey?: string;
-    allowedReceiptSigners?: string[];
-    minAmountRaw?: bigint;
-    /** Defaults to 3600. */
-    maxBlockAgeSec?: number;
-    /** Refuse blocks first seen before this unix time. */
-    minBlockTimestamp?: number;
-    /** Verified intent; its unique amount ties the payment to the caller. */
-    intent?: ZapIntent;
-    senderName?: string;
-    memo?: string;
-    targetEventId?: string;
-    zapRequest?: unknown;
-    receipt?: unknown;
-    onBuildReceipt?: (verified: {
-      txHash: string;
-      recipientAddress: string;
-      amountRaw: string;
-      senderPubkey?: string;
-      targetEventId?: string;
-      memo?: string;
-      zapRequest?: NostrEvent;
-    }) => NostrEvent;
-  }): Promise<VerifiedZapRecord> {
+  public claimZap(params: ClaimZapParams): Promise<{ zap: VerifiedZapRecord; repeated: boolean }> {
     if (!HEX_64_RE.test(params.txHash)) {
       return Promise.reject(
         new ZapVerificationError("INVALID_PARAMS", "txHash must be a 64-character hex string")
@@ -410,7 +415,9 @@ export class NanoZapVerifier {
       const intent = params.intent;
       // Text sent alongside a payment is only trusted from the holder of its intent.
       const senderName = intent ? sanitizeDisplayText(params.senderName, 64) : undefined;
-      const claimable = !this.store.has(txKey) || this.store.get(txKey)?.anonymous === true;
+      const stored = this.store.get(txKey);
+      if (intent && stored?.intentId === intent.id) return { zap: stored, repeated: true };
+      const claimable = !this.store.has(txKey) || stored?.anonymous === true;
       if (!claimable) {
         throw new ZapVerificationError(
           "REPLAY_DETECTED",
@@ -605,6 +612,7 @@ export class NanoZapVerifier {
         verifiedAt: this.nowSeconds(),
         ...(verified.blockTimestamp !== undefined ? { blockTimestamp: verified.blockTimestamp } : {}),
         ...(validatedReceipt ? { receipt: validatedReceipt } : {}),
+        ...(intent ? { intentId: intent.id } : {}),
         ...(proven ? {} : { anonymous: true }),
       };
 
@@ -612,7 +620,19 @@ export class NanoZapVerifier {
         throw new ZapVerificationError("REPLAY_DETECTED", "This zap request has already been used");
       }
       this.store.record(record, usedRequest);
-      return record;
+      return { zap: record, repeated: false };
     });
+  }
+
+  /** Like claimZap, but refuses every block that is already claimed. */
+  public async verifyAndClaimZap(params: ClaimZapParams): Promise<VerifiedZapRecord> {
+    const { zap, repeated } = await this.claimZap(params);
+    if (repeated) {
+      throw new ZapVerificationError(
+        "REPLAY_DETECTED",
+        "This Nano block hash has already been claimed as a zap"
+      );
+    }
+    return zap;
   }
 }

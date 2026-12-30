@@ -5,3 +5,4 @@ coverage/
 .env
 *.zaps-state.json
 *.zaps-state.json.journal
+*.zaps-state.json.lock

@@ -1,8 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { HEX_64_RE, UINT_RE } from "./types";
+import { INTENT_OFFSET_UNIT } from "./units";
 
-/** Tip amounts are whole multiples of this; the part below it identifies the intent. */
-export const INTENT_OFFSET_UNIT = 10n ** 15n;
+export { INTENT_OFFSET_UNIT };
 export const INTENT_TTL_SEC = 3600;
 const MAX_BASE_RAW = 133_248_297n * 10n ** 30n;
 const MAX_TOKEN_LEN = 512;

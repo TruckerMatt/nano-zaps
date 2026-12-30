@@ -4,12 +4,12 @@ import {
   HEX_128_RE,
   HEX_64_RE,
   isValidNanoAddress,
+  POSITIVE_INT_RE,
   KIND_NANO_ZAP_RECEIPT,
   KIND_NANO_ZAP_REQUEST,
   KIND_PROFILE,
   normalizeNanoAddress,
   rawToXno,
-  UINT_RE,
   type NostrEvent,
   type ParsedZapReceipt,
   type UnsignedNostrEvent,
@@ -210,7 +210,7 @@ export function buildZapRequest(params: {
   if (!isValidNanoAddress(params.recipientAddress)) {
     throw new Error("Invalid recipientAddress");
   }
-  if (!UINT_RE.test(params.amountRaw) || BigInt(params.amountRaw) <= 0n) {
+  if (!POSITIVE_INT_RE.test(params.amountRaw)) {
     throw new Error("amountRaw must be a positive integer string");
   }
   if (params.targetEventId !== undefined && !HEX_64_RE.test(params.targetEventId)) {
@@ -273,7 +273,7 @@ export function parseAndValidateZapRequest(event: unknown): ParsedZapRequest {
   if (!nanoTag.value || !isValidNanoAddress(nanoTag.value)) {
     throw new Error("Zap request missing valid 'nano' address tag");
   }
-  if (!amountTag.value || !UINT_RE.test(amountTag.value) || BigInt(amountTag.value) <= 0n) {
+  if (!amountTag.value || !POSITIVE_INT_RE.test(amountTag.value)) {
     throw new Error("Zap request missing valid positive 'amount' raw tag");
   }
   if (eTag.present && (!eTag.value || !HEX_64_RE.test(eTag.value))) {
@@ -326,7 +326,7 @@ export function buildZapReceipt(params: {
   if (!HEX_64_RE.test(params.txHash)) {
     throw new Error("txHash must be 64-character hex");
   }
-  if (!UINT_RE.test(params.amountRaw) || BigInt(params.amountRaw) <= 0n) {
+  if (!POSITIVE_INT_RE.test(params.amountRaw)) {
     throw new Error("amountRaw must be a positive integer string");
   }
   if (params.senderPubkey !== undefined && !HEX_64_RE.test(params.senderPubkey)) {
@@ -416,7 +416,7 @@ export function parseAndValidateZapReceipt(event: unknown): ParsedZapReceipt {
   if (!txTag.value || !HEX_64_RE.test(txTag.value)) {
     throw new Error("Zap receipt missing valid 'tx' 64-hex block hash tag");
   }
-  if (!amountTag.value || !UINT_RE.test(amountTag.value) || BigInt(amountTag.value) <= 0n) {
+  if (!amountTag.value || !POSITIVE_INT_RE.test(amountTag.value)) {
     throw new Error("Zap receipt missing valid positive 'amount' raw tag");
   }
 

@@ -45,6 +45,8 @@ export interface ZapReplayStoreOptions {
   /** Number of claimed hashes kept before the oldest are dropped (see minBlockTimestamp). */
   maxClaimedHashes?: number;
   nowSeconds?: () => number;
+  /** Called before every write; throwing refuses it (see acquireStateLock). */
+  beforeWrite?: () => void;
 }
 
 function isValidOptionalText(value: unknown): boolean {
@@ -68,7 +70,8 @@ function parseStoredZap(value: unknown): VerifiedZapRecord {
     typeof z.verifiedAt !== "number" ||
     !Number.isFinite(z.verifiedAt) ||
     !isValidOptionalText(z.senderName) ||
-    !isValidOptionalText(z.memo)
+    !isValidOptionalText(z.memo) ||
+    !isValidOptionalText(z.intentId)
   ) {
     throw new Error("invalid zap record");
   }
@@ -112,6 +115,7 @@ export class ZapReplayStore {
   private readonly journalFile?: string;
   private readonly maxClaimedHashes: number;
   private readonly nowSeconds: () => number;
+  private readonly beforeWrite: () => void;
   /** Claimed hash -> unix time it was claimed, oldest first. */
   private readonly claimedHashes = new Map<string, number>();
   private readonly usedRequests = new Map<string, number>();
@@ -126,6 +130,7 @@ export class ZapReplayStore {
     this.journalFile = options.stateFile ? `${options.stateFile}.journal` : undefined;
     this.maxClaimedHashes = Math.max(10, options.maxClaimedHashes ?? DEFAULT_MAX_CLAIMED_HASHES);
     this.nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+    this.beforeWrite = options.beforeWrite ?? (() => {});
     this.load();
   }
 
@@ -212,26 +217,39 @@ export class ZapReplayStore {
     const lines = journal.split("\n");
     lines.forEach((line, i) => {
       if (!line) return;
-      let entry: JournalEntry;
+      let entry: Partial<JournalEntry> | null = null;
       try {
-        entry = JSON.parse(line) as JournalEntry;
+        entry = JSON.parse(line) as Partial<JournalEntry> | null;
       } catch {
         // A crash during a write leaves a partial last line; that zap was never confirmed.
-        if (i !== lines.length - 1) this.warn(`skipped unreadable journal line ${i + 1}`);
+        if (i === lines.length - 1) return;
+      }
+      if (!entry || typeof entry !== "object") {
+        this.warn(`skipped unreadable journal line ${i + 1}`);
+        const hash = /^\{"h":"([0-9a-fA-F]{64})"/.exec(line)?.[1];
+        if (hash) this.keepClaimed(hash, this.nowSeconds());
         return;
       }
-      if (Array.isArray(entry.req)) this.usedRequests.set(entry.req[0], entry.req[1]);
-      this.loadRow(entry.zap, typeof entry.t === "number" ? entry.t : this.nowSeconds());
+      const claimedAt =
+        typeof entry.t === "number" && Number.isFinite(entry.t) ? entry.t : this.nowSeconds();
+      this.keepClaimed(entry.h, claimedAt);
+      if (Array.isArray(entry.req) && typeof entry.req[0] === "string" && typeof entry.req[1] === "number") {
+        this.usedRequests.set(entry.req[0], entry.req[1]);
+      }
+      this.loadRow(entry.zap, claimedAt);
     });
     this.zaps = this.zaps.slice(-MAX_HISTORY_RECORDS);
   }
 
-  /** One bad row must not stop the server, but its hash stays claimed. */
-  private loadRow(value: unknown, claimedAt: number): void {
-    const hash = (value as { txHash?: unknown } | null)?.txHash;
+  private keepClaimed(hash: unknown, claimedAt: number): void {
     if (typeof hash === "string" && HEX_64_RE.test(hash) && !this.has(hash)) {
       this.claimedHashes.set(hash.toUpperCase(), claimedAt);
     }
+  }
+
+  /** One bad row must not stop the server, but its hash stays claimed. */
+  private loadRow(value: unknown, claimedAt: number): void {
+    this.keepClaimed((value as { txHash?: unknown } | null | undefined)?.txHash, claimedAt);
     let zap: VerifiedZapRecord;
     try {
       zap = parseStoredZap(value);
@@ -255,6 +273,7 @@ export class ZapReplayStore {
   /** Writes a full snapshot and removes the journal it replaces. */
   public save(): void {
     if (!this.stateFile || !this.journalFile) return;
+    this.beforeWrite();
     mkdirSync(dirname(this.stateFile), { recursive: true, mode: 0o700 });
     const payload: SerializedZapState = {
       version: 1,
@@ -296,6 +315,7 @@ export class ZapReplayStore {
 
   private appendJournal(entry: JournalEntry): void {
     if (!this.stateFile || !this.journalFile) return;
+    this.beforeWrite();
     if (this.journalEntries >= COMPACT_AFTER_ENTRIES) this.save();
     mkdirSync(dirname(this.journalFile), { recursive: true, mode: 0o700 });
     const fd = openSync(this.journalFile, "a", 0o600);

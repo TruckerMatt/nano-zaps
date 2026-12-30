@@ -8,6 +8,7 @@ import { renderSVG } from "uqr";
 import { buildZapReceipt, getPublicKeyHex, sanitizeDisplayText } from "./nostr";
 import { ZapIntentIssuer, type ZapIntent } from "./intent";
 import { NostrRelayClient } from "./relay-client";
+import { acquireStateLock, type StateLock } from "./state-lock";
 import { ZapReplayStore } from "./store";
 import {
   HEX_64_RE,
@@ -174,6 +175,30 @@ function loadAssetCached(cache: Map<string, Buffer | null>, subdir: string, file
 export async function createNanoZapServer(
   options: NanoZapServerOptions
 ): Promise<NanoZapServerInstance> {
+  // Two servers with one state file would not see each other's claims.
+  const lock = options.stateFile ? await acquireStateLock(options.stateFile) : undefined;
+  try {
+    const server = await startServer(options, lock);
+    return {
+      ...server,
+      close: async () => {
+        try {
+          await server.close();
+        } finally {
+          lock?.release();
+        }
+      },
+    };
+  } catch (err) {
+    lock?.release();
+    throw err;
+  }
+}
+
+async function startServer(
+  options: NanoZapServerOptions,
+  lock: StateLock | undefined
+): Promise<NanoZapServerInstance> {
   if (!isValidNanoAddress(options.recipientAddress)) {
     throw new Error(`Invalid recipientAddress: ${options.recipientAddress}`);
   }
@@ -242,7 +267,11 @@ export async function createNanoZapServer(
     );
   }
 
-  const store = new ZapReplayStore({ stateFile: options.stateFile, nowSeconds });
+  const store = new ZapReplayStore({
+    stateFile: options.stateFile,
+    nowSeconds,
+    beforeWrite: lock?.assertHeld,
+  });
   const intents = new ZapIntentIssuer({
     keyHex: store.intentKeyHex,
     recipientAddress,
@@ -612,7 +641,7 @@ export async function createNanoZapServer(
 
       inFlightSubmits++;
       try {
-        const record = await verifier.verifyAndClaimZap({
+        const { zap: record, repeated } = await verifier.claimZap({
           txHash: body.txHash,
           expectedRecipient: recipientAddress,
           expectedRecipientPubkey: recipientPubkey,
@@ -642,6 +671,11 @@ export async function createNanoZapServer(
                   })
               : undefined,
         });
+
+        if (repeated) {
+          sendJson(res, 200, { ok: true, repeated: true, zap: record });
+          return;
+        }
 
         broadcastAlert(record);
 

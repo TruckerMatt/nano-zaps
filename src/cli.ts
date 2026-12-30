@@ -32,7 +32,7 @@ OPTIONS:
   --min-xno <decimal>           Minimum zap amount in XNO (default: 0.0001)
   --max-age <seconds>           Max accepted block age (serve default: 3600; verify: no limit)
   --state-file <path>           Replay-protection state file (default: ${DEFAULT_STATE_FILE};
-                                'none' keeps claims in memory only)
+                                'none' keeps claims in memory only). One server per file
   --trust-proxy                 Take client IPs from X-Forwarded-For (only behind a reverse proxy)
   --host <addr>                 Bind host (default: 127.0.0.1)
   --port <n>                    Bind port (default: 4050)
