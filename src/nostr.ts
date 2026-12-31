@@ -4,12 +4,12 @@ import {
   HEX_128_RE,
   HEX_64_RE,
   isValidNanoAddress,
+  POSITIVE_INT_RE,
   KIND_NANO_ZAP_RECEIPT,
   KIND_NANO_ZAP_REQUEST,
   KIND_PROFILE,
   normalizeNanoAddress,
   rawToXno,
-  UINT_RE,
   type NostrEvent,
   type ParsedZapReceipt,
   type UnsignedNostrEvent,
@@ -19,6 +19,7 @@ const MAX_EVENT_CONTENT_LEN = 4096;
 const MAX_MEMO_LEN = 280;
 const MAX_TAGS = 64;
 const MAX_TAG_ITEMS = 16;
+const MAX_TAG_ITEM_LEN = 2048;
 
 // Strip ASCII C0/DEL, C1 controls, bidi overrides/isolates, zero-width & line/para separators.
 const UNSAFE_DISPLAY_CHARS_RE =
@@ -81,7 +82,7 @@ export function isValidNostrEventShape(value: unknown): value is NostrEvent {
   }
   for (const tag of e.tags) {
     if (!Array.isArray(tag) || tag.length === 0 || tag.length > MAX_TAG_ITEMS) return false;
-    if (!tag.every((item) => typeof item === "string" && item.length <= 2048)) return false;
+    if (!tag.every((item) => typeof item === "string" && item.length <= MAX_TAG_ITEM_LEN)) return false;
   }
   return true;
 }
@@ -209,7 +210,7 @@ export function buildZapRequest(params: {
   if (!isValidNanoAddress(params.recipientAddress)) {
     throw new Error("Invalid recipientAddress");
   }
-  if (!UINT_RE.test(params.amountRaw) || BigInt(params.amountRaw) <= 0n) {
+  if (!POSITIVE_INT_RE.test(params.amountRaw)) {
     throw new Error("amountRaw must be a positive integer string");
   }
   if (params.targetEventId !== undefined && !HEX_64_RE.test(params.targetEventId)) {
@@ -272,7 +273,7 @@ export function parseAndValidateZapRequest(event: unknown): ParsedZapRequest {
   if (!nanoTag.value || !isValidNanoAddress(nanoTag.value)) {
     throw new Error("Zap request missing valid 'nano' address tag");
   }
-  if (!amountTag.value || !UINT_RE.test(amountTag.value) || BigInt(amountTag.value) <= 0n) {
+  if (!amountTag.value || !POSITIVE_INT_RE.test(amountTag.value)) {
     throw new Error("Zap request missing valid positive 'amount' raw tag");
   }
   if (eTag.present && (!eTag.value || !HEX_64_RE.test(eTag.value))) {
@@ -289,6 +290,19 @@ export function parseAndValidateZapRequest(event: unknown): ParsedZapRequest {
     ...(sanitizeDisplayText(event.content) ? { memo: sanitizeDisplayText(event.content) } : {}),
     createdAt: event.created_at,
   };
+}
+
+/**
+ * The request exactly as a receipt embeds it: only the signed NIP-01 fields, and
+ * short enough for the receipt's `description` tag to stay valid.
+ */
+export function serializeZapRequest(event: NostrEvent): string {
+  const { id, pubkey, created_at, kind, tags, content, sig } = event;
+  const json = JSON.stringify({ id, pubkey, created_at, kind, tags, content, sig });
+  if (json.length > MAX_TAG_ITEM_LEN) {
+    throw new Error(`Zap request is too long to embed (${json.length} > ${MAX_TAG_ITEM_LEN} characters)`);
+  }
+  return json;
 }
 
 export function buildZapReceipt(params: {
@@ -312,7 +326,7 @@ export function buildZapReceipt(params: {
   if (!HEX_64_RE.test(params.txHash)) {
     throw new Error("txHash must be 64-character hex");
   }
-  if (!UINT_RE.test(params.amountRaw) || BigInt(params.amountRaw) <= 0n) {
+  if (!POSITIVE_INT_RE.test(params.amountRaw)) {
     throw new Error("amountRaw must be a positive integer string");
   }
   if (params.senderPubkey !== undefined && !HEX_64_RE.test(params.senderPubkey)) {
@@ -349,7 +363,7 @@ export function buildZapReceipt(params: {
     tags.push(["e", params.targetEventId.toLowerCase()]);
   }
   if (params.zapRequest) {
-    tags.push(["description", JSON.stringify(params.zapRequest)]);
+    tags.push(["description", serializeZapRequest(params.zapRequest)]);
   }
   const content = sanitizeDisplayText(params.memo ?? params.zapRequest?.content) ?? "";
   return signNostrEvent(
@@ -402,7 +416,7 @@ export function parseAndValidateZapReceipt(event: unknown): ParsedZapReceipt {
   if (!txTag.value || !HEX_64_RE.test(txTag.value)) {
     throw new Error("Zap receipt missing valid 'tx' 64-hex block hash tag");
   }
-  if (!amountTag.value || !UINT_RE.test(amountTag.value) || BigInt(amountTag.value) <= 0n) {
+  if (!amountTag.value || !POSITIVE_INT_RE.test(amountTag.value)) {
     throw new Error("Zap receipt missing valid positive 'amount' raw tag");
   }
 
